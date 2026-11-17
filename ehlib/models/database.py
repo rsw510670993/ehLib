@@ -1563,6 +1563,9 @@ class Database:
             if "|" in s:
                 s = s.split("|", 1)[0].strip()
             s = s.rstrip("$").strip()
+            # exhentai 的 tag key 用下划线编码空格（sakida_saki == sakida saki），
+            # 不归一就会把同一个作者写成两条对象
+            s = _re.sub(r"\s+", " ", s.replace("_", " ")).strip()
             if "%" in s:
                 try:
                     from urllib.parse import unquote as _unquote
@@ -1573,6 +1576,17 @@ class Database:
 
         async with aiosqlite.connect(self._db_path) as db:
             db.row_factory = aiosqlite.Row
+            # 一次性读出全部对象，用归一键建索引：同一作者写成 artist:"sakida_saki$"、
+            # artist:"sakida saki$"、或 preset 里手写的 artist:sakida_saki$，都指向同一条对象；
+            # manual_tag（手动添加）也参与去重，不再另建一条。
+            _existing_by_key: dict[str, aiosqlite.Row] = {}
+            _all_rows = await (await db.execute("SELECT * FROM refresh_targets")).fetchall()
+            for _row in _all_rows:
+                _raw = str(_row["origin_artist"] or "") or str(_row["query"] or "")
+                _k = _normalize_artist_tagkey(_raw).lower()
+                if _k and _k not in _existing_by_key:
+                    _existing_by_key[_k] = _row
+
             for artist, favcats_set in (artist_favcats_map or {}).items():
                 artist_clean = _normalize_artist_tagkey(artist)
                 if not artist_clean:
@@ -1589,10 +1603,7 @@ class Database:
                     str(c) for c in sorted({int(c) for c in (favcats_set or set()) if 0 <= int(c) <= 9})
                 )
 
-                existing = await (await db.execute(
-                    "SELECT * FROM refresh_targets WHERE origin_kind='favorite_artist' AND origin_artist=? LIMIT 1",
-                    (artist_clean,),
-                )).fetchone()
+                existing = _existing_by_key.get(artist_clean.lower())
 
                 backfill_hit = False
                 if existing is None:
@@ -1620,6 +1631,11 @@ class Database:
                     )
                     if (cursor.rowcount or 0) > 0:
                         stats["created"] += 1
+                        _new_row = await (await db.execute(
+                            "SELECT * FROM refresh_targets WHERE id=?", (cursor.lastrowid,)
+                        )).fetchone()
+                        if _new_row is not None:
+                            _existing_by_key[artist_clean.lower()] = _new_row
                     continue
 
                 target_id = existing["id"]
@@ -1639,7 +1655,7 @@ class Database:
                 params = []
 
                 origin_fields_changed = False
-                if current_origin_kind != "favorite_artist":
+                if current_origin_kind not in ("favorite_artist", "manual_tag"):
                     set_clauses.append("origin_kind=?")
                     params.append("favorite_artist")
                     origin_fields_changed = True
@@ -1688,7 +1704,7 @@ class Database:
                     and current_force_crawl == force_crawl
                     and current_enabled == enabled_target
                     and current_name == system_computed_name
-                    and (current_origin_kind or "") == "favorite_artist"
+                    and (current_origin_kind or "") in ("favorite_artist", "manual_tag")
                     and current_origin_artist == artist_clean
                     and (current_origin_favcats or "") == origin_favcats_csv
                 )

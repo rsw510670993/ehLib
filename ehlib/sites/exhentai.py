@@ -871,53 +871,57 @@ class ExhentaiSite(SiteBase):
         self,
         favcat: int,
         page: int = 0,
-    ) -> tuple[list[dict], int]:
-        """抓取收藏夹单页列表。返回 (items, max_page_index)。
-        max_page_index 是 0-based 最大页码（=总页数-1）。
+        next_cursor: str = "",
+    ) -> tuple[list[dict], str, int]:
+        """抓取收藏夹一页。返回 (items, next_cursor, total_in_favcat)。
+
+        exhentai 收藏夹分页用的是游标 `next=<gid>`，传 `page=N` 会被服务端忽略、
+        每次回同一页 50 条——所以翻页必须把上一页给出的 next 游标带回来；
+        next_cursor 为空字符串表示已经到底。
+        total_in_favcat 取自顶部收藏夹 tab 上的计数（拿不到时 -1），
+        用来识别「收藏夹比 50 条多、但只抓到第一页」这种漏抓。
         """
         import re
-        if page < 0:
-            page = 0
-        params = {}
+        params: dict[str, str] = {}
         if favcat is not None and 0 <= favcat <= 9:
             params["favcat"] = str(favcat)
-        if page > 0:
+        cursor = str(next_cursor or "").strip()
+        if cursor:
+            params["next"] = cursor
+        elif page and page > 0:
+            # 兼容旧调用：page 对 exhentai 无效，但保留以免调用方写完才发现
             params["page"] = str(page)
         url = f"{EXHENTAI_BASE}/favorites.php"
         resp = await self._session.fetch(self.name, url, params=params)
         if self._session.is_cloudflare_blocked(resp):
             raise RuntimeError("Cloudflare blocked favorites page. Refresh cookies or try browser mode.")
         if resp.status_code == 404:
-            return [], 0
+            return [], "", -1
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         items = self._parse_favorites_page(soup)
-        max_page = page
-        import re
-        # 先查常见精确父节点（快），查不到再 fallback 扫整页所有带 page= 的 a（防改版）
-        ptt_candidates = list(
-            soup.select(
-                "div.ido a[href], div.ptt a[href], table.ptt a[href], "
-                "div.ptb a[href], table.ptb a[href], div.pagination a[href], "
-                "div.pager a[href]"
-            )
-        )
-        if not ptt_candidates:
-            ptt_candidates = list(soup.find_all("a", href=True))
-        for a in ptt_candidates:
-            href = a.get("href", "")
-            if not href or "favorites.php" not in href and "/favorites.php" not in href:
-                # 允许相对 href："?favcat=0&page=2" 这种不带 host 的
-                if "page=" not in href:
-                    continue
-            m = re.search(r"[?&]page=(\d+)", href)
+
+        next_out = ""
+        if items:
+            html = resp.text or ""
+            m = re.search(r"favorites\.php\?[^\"'\s>]*next=(\d+)", html)
             if m:
-                p = int(m.group(1))
-                if p > max_page:
-                    max_page = p
-        if not items:
-            max_page = page
-        return items, max_page
+                next_out = m.group(1)
+
+        total = -1
+        try:
+            for fp in soup.select("div.fp, div.fps"):
+                onclick = str(fp.get("onclick") or "")
+                mm = re.search(r"favcat=(\d+)", onclick)
+                if not mm or int(mm.group(1)) != int(favcat or 0):
+                    continue
+                digits = re.sub(r"[^0-9]", "", fp.get_text(strip=True))
+                if digits:
+                    total = int(digits)
+                break
+        except Exception:
+            total = -1
+        return items, next_out, total
 
     async def fetch_watched_tags(self) -> list[dict]:
         """抓 https://exhentai.org/mytags，返回打了 Watched/Hidden 标记的用户标签。

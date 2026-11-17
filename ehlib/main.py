@@ -1095,7 +1095,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
 
         for favcat in favcats:
             page = 0
-            visited_max = -1
+            next_cursor = ""
             visited_any = False
             cat_seen: set[str] = set()
             while True:
@@ -1103,7 +1103,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     break
                 t_before = time.time()
                 try:
-                    page_items, max_page_idx = await site.fetch_favorites_page(favcat, page=page)
+                    page_items, next_cursor_new, page_total = await site.fetch_favorites_page(
+                        favcat, page=page, next_cursor=next_cursor
+                    )
                 except Exception as exc:
                     summary["errors"].append(f"list_favcat_{favcat}_page_{page}: {type(exc).__name__}: {exc}")
                     print(f"[favcat={favcat}] page {page} FAILED: {exc}", file=sys.stderr)
@@ -1120,10 +1122,11 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     list_intervals.append(t_after - t_before)
                 summary["favorites_list_pages_fetched"] += 1
                 visited_any = True
-                if visited_max < 0:
-                    visited_max = max_page_idx
-                visited_max = max(visited_max, max_page_idx)
-                list_plan_total_pages_by_favcat[int(favcat)] = max(1, int(max_page_idx or 0) + 1)
+                if page_total and page_total > 0:
+                    summary.setdefault("favcat_totals", {})[str(int(favcat))] = int(page_total)
+                    list_plan_total_pages_by_favcat[int(favcat)] = max(1, (int(page_total) + 49) // 50)
+                else:
+                    list_plan_total_pages_by_favcat[int(favcat)] = max(1, page + 1)
                 if pages_per_cat_int is not None:
                     list_plan_total_pages_by_favcat[int(favcat)] = min(
                         list_plan_total_pages_by_favcat[int(favcat)], int(pages_per_cat_int)
@@ -1141,7 +1144,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     "items_seen": int(summary["favorite_items_seen"] + len(page_items)),
                     "favcat": int(favcat),
                     "page": int(page),
-                    "max_page": int(max_page_idx or 0),
+                    "max_page": int(list_plan_total_pages_by_favcat[int(favcat)] - 1),
+                    "favcat_total": int(page_total or -1),
+                    "next_cursor": str(next_cursor_new or ""),
                 })
 
                 for it in page_items:
@@ -1158,11 +1163,13 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                         cat_seen.add(s)
                     _ = updated
 
-                if len(page_items) < 25 or page >= max_page_idx:
+                # exhentai 用 next 游标翻页；空游标或游标没前进 = 到底了
+                if not next_cursor_new or next_cursor_new == next_cursor:
                     break
+                next_cursor = next_cursor_new
                 page += 1
                 wait = random_module.uniform(LIST_DELAY_MIN, LIST_DELAY_MAX)
-                print(f"[favcat={favcat}] page {page-1}/{max_page_idx} done -> wait {wait:.1f}s")
+                print(f"[favcat={favcat}] page {page-1} done (cursor -> {next_cursor}) -> wait {wait:.1f}s")
                 await sleep(wait)
 
             if visited_any:
@@ -1345,6 +1352,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                 s = s.split("|", 1)[0].strip()
             # 去结尾 $（兼容直接写 artist:"xxx$" 的行尾）
             s = s.rstrip("$").strip()
+            # exhentai 的 tag key 用下划线编码空格（sakida_saki == sakida saki），
+            # 不归一就会把同一个作者写成两条对象
+            s = _re.sub(r"\s+", " ", s.replace("_", " ")).strip()
             # unquote 兜底（%xx 编码）
             if "%" in s:
                 try:
