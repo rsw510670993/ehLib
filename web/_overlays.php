@@ -32,6 +32,32 @@
                 </div>
             </div>
         </div>
+        <div class="modal fade" id="rt_add_modal" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <h5 class="modal-title">添加关注对象</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="small text-muted mb-2">
+                            一行一个，直接贴 exhentai 检索条件（<code>artist:yaminabe$</code>、<code>group:"yamada ichizoku.$"</code>）；只写名字按作者处理；行首 <code>-</code> 表示排除。重复项自动合并。
+                        </div>
+                        <textarea class="form-control form-control-sm" id="rt_add_input" rows="8" spellcheck="false" placeholder="artist:yaminabe$"></textarea>
+                        <div class="form-check small mt-2">
+                            <input class="form-check-input" type="checkbox" id="rt_add_enabled" checked>
+                            <label class="form-check-label" for="rt_add_enabled">立即启用（仅对新建对象生效；已存在的保持原开关）</label>
+                        </div>
+                        <div id="rt_add_result" class="small mt-2"></div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                        <button type="button" class="btn btn-primary btn-sm" id="rt_add_submit" onclick="submitRefreshTargets()">加入</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- ═══ 阅读器 ═══ -->
         <div id="reader_page" class="section-hidden">
             <div class="reader-header">

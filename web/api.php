@@ -1040,6 +1040,7 @@ function _open_sqlite($db_path) {
     $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     // ——— 纯读场景安全的 6 条 PRAGMA 读优化（写请求也安全因为只有 crawl/download  worker 并发少，synchronous=NORMAL WAL 下仍安全，极端异常最多丢最后一次提交无数据损坏）
+    $pdo->exec("PRAGMA busy_timeout = 8000");  // 写锁被占（例如同步/爬取进程正在写）时等待 8s 再报错，避免 UI 一点就 failed
     $pdo->exec("PRAGMA journal_mode = WAL");
     $pdo->exec("PRAGMA synchronous = NORMAL");   // FULL → NORMAL（WAL 下 ACID 仍满足；吞吐 +40%）
     $pdo->exec("PRAGMA cache_size = -16384");    // 页缓存 16MB（34.6MB DB 直接全装内存省 I/O）
@@ -1748,7 +1749,7 @@ try {
             break;
 
         case 'sync_favorite_authors':
-            $favcats_raw = trim((string)($_POST['favcats'] ?? '0,1,9'));
+            $favcats_raw = trim((string)($_POST['favcats'] ?? '0,1,2,3,4,5,6,7,8,9'));
             $pages_per_cat = max(0, (int)($_POST['pages_per_cat'] ?? 0));
             $max_detail = max(0, (int)($_POST['max_detail'] ?? 0));
             $dry_run = !empty($_POST['dry_run']);
@@ -1763,7 +1764,7 @@ try {
                 }
             }
             $favcats = array_values(array_unique($favcats));
-            if (empty($favcats)) $favcats = [0, 1, 9];
+            if (empty($favcats)) $favcats = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
             $args = ['sync-exhentai-favorite-authors'];
             $args[] = '--favcats';
@@ -2741,7 +2742,7 @@ try {
                 $total = (int)($total_row['c'] ?? 0);
                 $total_pages = (int)ceil($total / $per_page);
 
-                $stmt = $pdo->prepare('SELECT id,preset_id,name,query,categories,languages,force_crawl,completed_at,enabled,origin_kind,origin_artist,origin_favcats FROM refresh_targets ORDER BY completed_at DESC,id DESC LIMIT ? OFFSET ?');
+                $stmt = $pdo->prepare("SELECT id,preset_id,name,query,categories,languages,force_crawl,completed_at,enabled,origin_kind,origin_artist,origin_favcats FROM refresh_targets ORDER BY CASE WHEN COALESCE(completed_at,'')='' THEN replace(created_at,'T',' ') ELSE replace(completed_at,'T',' ') END DESC,id DESC LIMIT ? OFFSET ?");
                 $stmt->bindValue(1, $per_page, PDO::PARAM_INT);
                 $stmt->bindValue(2, $offset, PDO::PARAM_INT);
                 $stmt->execute();
@@ -2842,6 +2843,169 @@ try {
                     'total' => $total,
                     'total_pages' => $total_pages,
                 ]);
+            } catch (Exception $e) { error_exit($e->getMessage()); }
+            break;
+
+        // ————— 手动加入 / 移除定期刷新对象（关注对象）—————
+        // 一行一个检索条件：artist:yaminabe$ / artist:"iruma kamiri$" / group:xxx / 裸名字（按作者处理）
+        // 规范化成 exhentai 的 <ns>:"<key>$" 形式后再落库，和「从远程收藏同步作者」写入的对象完全同构。
+        case 'add_refresh_targets':
+            $raw = (string)($_POST['tags'] ?? ($_POST['query'] ?? ''));
+            if (trim($raw) === '') error_exit('请输入要添加的作者或检索条件');
+            $def_categories = 'Doujinshi,Manga,Artist CG,Game CG,Image Set';
+            $def_languages = 'japanese,chinese,speechless,text cleaned';
+            $new_categories = trim((string)($_POST['categories'] ?? ''));
+            $new_languages = trim((string)($_POST['languages'] ?? ''));
+            if ($new_categories === '') $new_categories = $def_categories;
+            if ($new_languages === '') $new_languages = $def_languages;
+            $enabled = array_key_exists('enabled', $_POST) ? (!empty($_POST['enabled']) ? 1 : 0) : 1;
+
+            $RT_NS = ['artist', 'group', 'parody', 'character', 'female', 'male', 'mixed', 'other', 'language', 'reclass', 'category', 'cosplayer'];
+            $RT_NS_DISPLAY = [
+                'artist' => '作者', 'group' => '社团', 'parody' => '原作', 'character' => '角色',
+                'female' => '女性', 'male' => '男性', 'mixed' => '混合', 'other' => '其他',
+                'language' => '语言', 'reclass' => '分类', 'category' => '分类', 'cosplayer' => 'Coser',
+            ];
+
+            if (!function_exists('_rt_normalize_key')) {
+                // 把库里已有的各种写法（artist:"x$" / artist:x$ / 别名 a | b / 下划线）压成比较键
+                function _rt_normalize_key($query, $origin_artist = '') {
+                    $s = trim((string)$query);
+                    if ($s !== '' && preg_match('/^(-?)([a-zA-Z_]+)\s*:\s*(.+)$/', $s, $m)) {
+                        $neg = $m[1];
+                        $ns = strtolower($m[2]);
+                        $val = trim($m[3], " \t\"'");
+                        if ($ns === 'category') $ns = 'reclass';
+                    } elseif ($s !== '') {
+                        $neg = '';
+                        $ns = 'artist';
+                        $val = trim($s, " \t\"'");
+                    } else {
+                        $neg = '';
+                        $ns = 'artist';
+                        $val = trim((string)$origin_artist, " \t\"'");
+                    }
+                    while (substr($val, -1) === '$') $val = substr($val, 0, -1);
+                    if (strpos($val, '|') !== false) $val = trim(explode('|', $val, 2)[0]);
+                    $val = trim(preg_replace('/\s+/u', ' ', $val));
+                    if ($val === '') return '';
+                    return $neg . $ns . '|' . strtolower($val);
+                }
+            }
+
+            $parsed = [];
+            $invalid = [];
+            foreach (preg_split('/\r\n|\r|\n/', $raw) as $one_line) {
+                $line = trim((string)$one_line);
+                if ($line === '' || $line[0] === '#' || strpos($line, '//') === 0) continue;
+                $neg = '';
+                if ($line[0] === '-') { $neg = '-'; $line = trim(substr($line, 1)); }
+                if ($line === '') { $invalid[] = trim((string)$one_line); continue; }
+                $ns = 'artist';
+                $value = $line;
+                if (preg_match('/^([a-zA-Z_]{2,20})\s*:(.*)$/', $line, $mm) && in_array(strtolower($mm[1]), $RT_NS, true)) {
+                    $ns = strtolower($mm[1]);
+                    $value = trim($mm[2]);
+                }
+                if ($ns === 'category') $ns = 'reclass';
+                // 先去掉结尾的 $（exhentai 精确匹配符），再剥包裹的引号，最后压空格
+                $value = trim($value);
+                while (substr($value, -1) === '$') $value = substr($value, 0, -1);
+                $value = trim(trim($value), " \t\"'");
+                if (strpos($value, '|') !== false) $value = trim(explode('|', $value, 2)[0]);
+                $value = trim(preg_replace('/\s+/u', ' ', $value));
+                if ($value === '' || strlen($value) > 400) { $invalid[] = trim((string)$one_line); continue; }
+                $query = $neg . $ns . ':"' . $value . '$"';
+                $display = ($RT_NS_DISPLAY[$ns] ?? $ns) . ':' . $value;
+                if ($neg !== '') $display = '排除 ' . $display;
+                $parsed[$neg . $ns . '|' . strtolower($value)] = [
+                    'query' => $query, 'ns' => $ns, 'value' => $value, 'neg' => $neg, 'display' => $display,
+                ];
+            }
+            if (empty($parsed)) error_exit('没有解析出有效的检索条件' . (empty($invalid) ? '' : '（' . implode('、', array_slice($invalid, 0, 3)) . '）'));
+
+            try {
+                $pdo = _pdo();
+                $pdo->exec("CREATE TABLE IF NOT EXISTS refresh_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, preset_id INTEGER UNIQUE, name TEXT NOT NULL, query TEXT NOT NULL, categories TEXT DEFAULT '', languages TEXT DEFAULT '', force_crawl INTEGER DEFAULT 0, completed_at TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '')");
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_kind TEXT DEFAULT ''"); } catch (Exception $eA) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_artist TEXT DEFAULT ''"); } catch (Exception $eB) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_favcats TEXT DEFAULT ''"); } catch (Exception $eC) {}
+
+                $existing = [];
+                foreach ($pdo->query("SELECT id,query,origin_artist,origin_kind FROM refresh_targets")->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $k = _rt_normalize_key((string)($row['query'] ?? ''), (string)($row['origin_artist'] ?? ''));
+                    if ($k !== '' && !isset($existing[$k])) $existing[$k] = (int)$row['id'];
+                }
+
+                $ins = $pdo->prepare(
+                    "INSERT INTO refresh_targets
+                     (preset_id, name, query, categories, languages, force_crawl, completed_at, enabled, created_at, origin_kind, origin_artist, origin_favcats)
+                     VALUES (NULL, ?, ?, ?, ?, 0, '', ?, ?, 'manual_tag', ?, '')"
+                );
+                $upd_fill = $pdo->prepare(
+                    "UPDATE refresh_targets SET
+                       categories=CASE WHEN COALESCE(categories,'')='' THEN ? ELSE categories END,
+                       languages=CASE WHEN COALESCE(languages,'')='' THEN ? ELSE languages END,
+                       origin_kind=CASE WHEN COALESCE(origin_kind,'')='' THEN 'manual_tag' ELSE origin_kind END,
+                       origin_artist=CASE WHEN COALESCE(origin_artist,'')='' THEN ? ELSE origin_artist END
+                     WHERE id=?"
+                );
+
+                $created = 0; $updated = 0; $unchanged = 0;
+                $items = [];
+                $now = date('Y-m-d H:i:s');
+                $pdo->beginTransaction();
+                foreach ($parsed as $key => $p) {
+                    $artist_field = ($p['neg'] === '' && $p['ns'] === 'artist') ? $p['value'] : '';
+                    if (isset($existing[$key])) {
+                        $id = $existing[$key];
+                        $cur = $pdo->prepare("SELECT id,enabled,categories,languages,origin_kind,origin_artist FROM refresh_targets WHERE id=?");
+                        $cur->execute([$id]);
+                        $row = $cur->fetch(PDO::FETCH_ASSOC);
+                        $changed = false;
+                        if ($row) {
+                            // 仅补空字段，不覆盖用户已有设置（含 enabled 开关：已存在对象保持原状）
+                            $fill = ($row['categories'] ?? '') === ''
+                                || ($row['languages'] ?? '') === ''
+                                || ($row['origin_kind'] ?? '') === ''
+                                || ($row['origin_artist'] ?? '') === '';
+                            if ($fill) {
+                                $upd_fill->execute([$new_categories, $new_languages, $artist_field, $id]);
+                                $changed = true;
+                            }
+                        }
+                        if ($changed) $updated++; else $unchanged++;
+                        $items[] = ['query' => $p['query'], 'name' => $p['display'], 'result' => $changed ? 'updated' : 'unchanged', 'id' => $id];
+                    } else {
+                        $ins->execute([$p['display'], $p['query'], $new_categories, $new_languages, $enabled, $now, $artist_field]);
+                        $new_id = (int)$pdo->lastInsertId();
+                        $existing[$key] = $new_id;
+                        $created++;
+                        $items[] = ['query' => $p['query'], 'name' => $p['display'], 'result' => 'created', 'id' => $new_id];
+                    }
+                }
+                $pdo->commit();
+
+                json_exit([
+                    'message' => '已加入 ' . count($parsed) . ' 个对象：新建 ' . $created . '，更新 ' . $updated . '，无变化 ' . $unchanged,
+                    'created' => $created,
+                    'updated' => $updated,
+                    'unchanged' => $unchanged,
+                    'invalid' => $invalid,
+                    'items' => $items,
+                ]);
+            } catch (Exception $e) { error_exit($e->getMessage()); }
+            break;
+
+        case 'delete_refresh_target':
+            $id = (int)($_POST['id'] ?? ($_GET['id'] ?? 0));
+            if ($id <= 0) error_exit('id required');
+            try {
+                $pdo = _pdo();
+                $stmt = $pdo->prepare('DELETE FROM refresh_targets WHERE id=?');
+                $stmt->execute([$id]);
+                if ($stmt->rowCount() < 1) error_exit('刷新对象不存在或已删除');
+                json_exit(['message' => '已移除该刷新对象']);
             } catch (Exception $e) { error_exit($e->getMessage()); }
             break;
 

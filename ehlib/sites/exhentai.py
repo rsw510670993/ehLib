@@ -3,7 +3,7 @@ import httpx
 from asyncio import sleep, to_thread
 from math import ceil
 from pathlib import Path
-from urllib.parse import urljoin, urlencode
+from urllib.parse import urljoin, urlencode, unquote
 
 from bs4 import BeautifulSoup
 
@@ -23,6 +23,55 @@ _translator_loaded = False
 
 EXHENTAI_BASE = "https://exhentai.org"
 EHENTAI_BASE = "https://e-hentai.org"
+
+
+def parse_watched_tags(html: str) -> list[dict]:
+    """解析 https://exhentai.org/mytags 里的用户标签标记（Watched / Hidden）。
+
+    返回：[{"ns": "artist", "key": "yaminabe", "watched": True, "hidden": False, "raw": "artist:yaminabe"}]
+    只返回打了 Watched 或 Hidden 标记的标签；结构变了解析不到时返回空列表（不抛错）。
+    """
+    try:
+        soup = BeautifulSoup(html or "", "html.parser")
+    except Exception:
+        return []
+    out: list[dict] = []
+    for block in soup.select('div[id^="usertag_"]'):
+        tid = str(block.get("id") or "").replace("usertag_", "").strip()
+        if not tid.isdigit() or tid == "0":
+            continue  # usertag_0 是「新增标签」模板块
+        raw = ""
+        preview = block.select_one("div[id^='tagpreview_']")
+        if preview is not None:
+            raw = str(preview.get("title") or preview.get_text(strip=True) or "").strip()
+        if not raw:
+            link = block.select_one("a[href*='/tag/']")
+            if link is not None:
+                href = str(link.get("href") or "")
+                marker = "/tag/"
+                if marker in href:
+                    raw = unquote(href.split(marker, 1)[1]).replace("+", " ").strip()
+        if ":" not in raw:
+            continue
+        ns, key = raw.split(":", 1)
+        ns = ns.strip().lower()
+        key = key.strip()
+        if not ns or not key:
+            continue
+        watch_el = block.select_one("input[id='tagwatch_%s']" % tid)
+        hide_el = block.select_one("input[id='taghide_%s']" % tid)
+        is_watched = bool(watch_el is not None and watch_el.has_attr("checked"))
+        is_hidden = bool(hide_el is not None and hide_el.has_attr("checked"))
+        if not (is_watched or is_hidden):
+            continue
+        out.append({
+            "ns": ns,
+            "key": key,
+            "watched": is_watched,
+            "hidden": is_hidden,
+            "raw": raw,
+        })
+    return out
 
 
 class ExhentaiSite(SiteBase):
@@ -869,6 +918,21 @@ class ExhentaiSite(SiteBase):
         if not items:
             max_page = page
         return items, max_page
+
+    async def fetch_watched_tags(self) -> list[dict]:
+        """抓 https://exhentai.org/mytags，返回打了 Watched/Hidden 标记的用户标签。
+
+        关注（Watched）的 artist 标签是自动爬取对象的第二个来源：
+        收藏夹里没有这个作者的作品时，靠 watch 也能把它纳入定期刷新。
+        """
+        url = f"{EXHENTAI_BASE}/mytags"
+        resp = await self._session.fetch(self.name, url)
+        if self._session.is_cloudflare_blocked(resp):
+            raise RuntimeError("Cloudflare blocked the mytags page. Refresh cookies or try browser mode.")
+        if resp.status_code == 404:
+            return []
+        resp.raise_for_status()
+        return parse_watched_tags(resp.text)
 
     def _parse_favorites_page(self, soup: BeautifulSoup) -> list[dict]:
         """解析 favorites.php 单页结构，只提取列表层能拿到的字段。

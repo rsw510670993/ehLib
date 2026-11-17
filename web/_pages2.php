@@ -121,6 +121,7 @@
                         <div class="card-head">
                             <h2>定时同步<span class="hint">每周只把已开启项加入普通爬取队列</span></h2>
                             <div class="actions">
+                                <button class="btn ghost sm" type="button" id="rt_add_btn" onclick="openRefreshTargetAddDialog()" title="手动把作者或检索条件加入定期刷新对象"><i class="fas fa-plus"></i><span>添加关注对象</span></button>
                                 <button class="btn ghost sm" type="button" id="sync_fav_btn" onclick="syncFavoriteAuthors()" title="从远程收藏夹扫描并注册作者刷新对象（带节流）"><i class="fas fa-cloud-arrow-down"></i><span>从远程收藏同步作者</span></button>
                                 <button class="btn danger sm d-none" type="button" id="sync_fav_cancel_btn" onclick="cancelSyncFavoriteAuthors()" title="终止当前同步任务"><i class="fas fa-stop"></i><span>终止同步</span></button>
                                 <button class="btn ghost sm icon-only" type="button" onclick="loadRefreshTargets()" title="刷新列表"><i class="fas fa-rotate"></i></button>

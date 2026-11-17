@@ -886,7 +886,7 @@ async def cmd_backfill_search_names(_args: argparse.Namespace, _config: Config, 
 
 
 async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: Config, db: Database) -> None:
-    """扫 exhentai 收藏夹 favcat (默认 0/1/9)，按作者维度生成 refresh_targets。"""
+    """扫 exhentai 收藏夹 favcat (默认全部 0-9)，按作者维度生成 refresh_targets。"""
     import random as random_module
     from datetime import datetime as datetime_module
     import aiosqlite as _aiosqlite
@@ -933,7 +933,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
     summary["cookies_ok"] = True
 
     # 2. 解析参数
-    favcats_raw = [s for s in str(getattr(args, "favcats", "0,1,9") or "0,1,9").split(",") if s.strip()]
+    favcats_raw = [s for s in str(getattr(args, "favcats", "0,1,2,3,4,5,6,7,8,9") or "0,1,2,3,4,5,6,7,8,9").split(",") if s.strip()]
     favcats: list[int] = []
     for raw in favcats_raw:
         try:
@@ -942,7 +942,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                 favcats.append(c)
         except Exception:
             pass
-    favcats = list(dict.fromkeys(favcats)) or [0, 1, 9]
+    favcats = list(dict.fromkeys(favcats)) or [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     summary["favcats_requested"] = list(favcats)
 
     pages_per_cat = getattr(args, "pages_per_cat", None)
@@ -1438,6 +1438,46 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                         artist_favcats[_a_key] = set()
                     artist_favcats[_a_key].update(_fcs)
 
+        # 5.5 关注标签（/mytags 里 Watched 的 artist）并入：作者不在收藏夹时靠 watch 也能进自动爬取对象
+        watched_stats = {"enabled": not bool(getattr(args, "no_watched", False)), "fetched": 0, "artist_tags": 0, "added": 0, "error": ""}
+        if watched_stats["enabled"]:
+            _emit_event({
+                "__kind": "stage",
+                "stage": "watched",
+                "message": "读取 mytags 关注标签",
+            })
+            try:
+                _watched_tags = await site.fetch_watched_tags()
+                watched_stats["fetched"] = len(_watched_tags)
+                _added_keys = []
+                for _wt in _watched_tags:
+                    if not _wt.get("watched") or _wt.get("hidden"):
+                        continue
+                    if str(_wt.get("ns") or "").lower() != "artist":
+                        continue
+                    watched_stats["artist_tags"] += 1
+                    _wkey = _normalize_artist_tagkey(_wt.get("key"))
+                    if not _wkey:
+                        continue
+                    if _wkey not in artist_favcats:
+                        _added_keys.append(_wkey)
+                    artist_favcats.setdefault(_wkey, set())
+                watched_stats["added"] = len(_added_keys)
+                watched_stats["artists"] = _added_keys
+            except Exception as exc:
+                watched_stats["error"] = f"{type(exc).__name__}: {exc}"
+                summary["errors"].append(f"mytags: {watched_stats['error']}")
+                print(f"[mytags] FAILED: {exc}", file=sys.stderr)
+        summary["watched_tags"] = watched_stats
+        _emit_event({
+            "__kind": "progress",
+            "stage": "watched",
+            "fetched": int(watched_stats["fetched"]),
+            "artist_tags": int(watched_stats["artist_tags"]),
+            "added": int(watched_stats["added"]),
+            "error": watched_stats["error"],
+        })
+
         summary["unique_artists"] = len(artist_favcats)
         summary["artists_tagkeys"] = sorted(artist_favcats.keys())
         _emit_event({
@@ -1759,12 +1799,13 @@ def main() -> None:
         "sync-exhentai-favorite-authors",
         help="Sync exhentai favorites favcats (0/1/9) and create/update author-level periodic refresh targets",
     )
-    sync_fav.add_argument("--favcats", default="0,1,9", help="Comma-separated favorite categories to sync (0-9). Default: 0,1,9")
+    sync_fav.add_argument("--favcats", default="0,1,2,3,4,5,6,7,8,9", help="Comma-separated favorite categories to sync (0-9). Default: all slots 0-9")
     sync_fav.add_argument("--pages-per-cat", default=None, help="Max pages per favcat. Omit/empty = full scan.")
     sync_fav.add_argument("--max-detail", default=None, help="Max gallery detail pages to fetch for author extraction (smoke test).")
     sync_fav.add_argument("--dry-run", action="store_true", help="Do not write DB; only print what would be done.")
     sync_fav.add_argument("--no-upsert-name", action="store_true", help="Never overwrite the refresh_target name (protect user-customized names).")
     sync_fav.add_argument("--force-metadata", action="store_true", help="Force re-fetching gallery detail even if a cached artists_json already exists in remote_favorites.")
+    sync_fav.add_argument("--no-watched", action="store_true", help="Skip exhentai /mytags watched artist tags (default: include them as refresh targets).")
 
     recover = subparsers.add_parser("recover-orphans", help="Scan download dirs and recover galleries with no DB record")
     recover.add_argument("--source", choices=["nhentai", "exhentai"], help="Limit scan to a specific source")
