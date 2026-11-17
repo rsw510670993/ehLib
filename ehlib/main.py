@@ -886,7 +886,7 @@ async def cmd_backfill_search_names(_args: argparse.Namespace, _config: Config, 
 
 
 async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: Config, db: Database) -> None:
-    """扫 exhentai 收藏夹 favcat (默认全部 0-9)，按作者维度生成 refresh_targets。"""
+    """扫 exhentai 收藏夹 favcat (默认 0/1/9；7/8 是用户刻意不自动爬的档)，按作者维度生成 refresh_targets。"""
     import random as random_module
     from datetime import datetime as datetime_module
     import aiosqlite as _aiosqlite
@@ -933,7 +933,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
     summary["cookies_ok"] = True
 
     # 2. 解析参数
-    favcats_raw = [s for s in str(getattr(args, "favcats", "0,1,2,3,4,5,6,7,8,9") or "0,1,2,3,4,5,6,7,8,9").split(",") if s.strip()]
+    favcats_raw = [s for s in str(getattr(args, "favcats", "0,1,9") or "0,1,9").split(",") if s.strip()]
     favcats: list[int] = []
     for raw in favcats_raw:
         try:
@@ -942,7 +942,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                 favcats.append(c)
         except Exception:
             pass
-    favcats = list(dict.fromkeys(favcats)) or [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    favcats = list(dict.fromkeys(favcats)) or [0, 1, 9]
     summary["favcats_requested"] = list(favcats)
 
     pages_per_cat = getattr(args, "pages_per_cat", None)
@@ -1799,7 +1799,7 @@ def main() -> None:
         "sync-exhentai-favorite-authors",
         help="Sync exhentai favorites favcats (0/1/9) and create/update author-level periodic refresh targets",
     )
-    sync_fav.add_argument("--favcats", default="0,1,2,3,4,5,6,7,8,9", help="Comma-separated favorite categories to sync (0-9). Default: all slots 0-9")
+    sync_fav.add_argument("--favcats", default="0,1,9", help="Comma-separated favorite categories to sync (0-9). Default: 0,1,9 (slots 7/8 are deliberately excluded)")
     sync_fav.add_argument("--pages-per-cat", default=None, help="Max pages per favcat. Omit/empty = full scan.")
     sync_fav.add_argument("--max-detail", default=None, help="Max gallery detail pages to fetch for author extraction (smoke test).")
     sync_fav.add_argument("--dry-run", action="store_true", help="Do not write DB; only print what would be done.")

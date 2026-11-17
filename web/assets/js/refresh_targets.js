@@ -281,7 +281,7 @@ async function removeRefreshTarget(id) {
 
 async function syncFavoriteAuthors() {
     const defaults = {
-        favcats: '0,1,2,3,4,5,6,7,8,9',
+        favcats: '0,1,9',
         pages_per_cat: 0,
         max_detail: 0,
         dry_run: false,
@@ -445,7 +445,7 @@ async function syncFavoriteAuthors() {
         }
 
         const statPills = [];
-        statPills.push('<span class="badge bg-light text-dark border"><i class="fas fa-folder-open me-1"></i>收藏夹 ' + escapeHtml(String(cfg.favcats || '0,1,2,3,4,5,6,7,8,9')) + '</span>');
+        statPills.push('<span class="badge bg-light text-dark border"><i class="fas fa-folder-open me-1"></i>收藏夹 ' + escapeHtml(String(cfg.favcats || '0,1,9')) + '</span>');
         if (cfg.dry_run) statPills.push('<span class="badge bg-warning text-dark"><i class="fas fa-eye me-1"></i>DRY-RUN 预览</span>');
         statPills.push('<span class="badge bg-light text-dark border"><i class="fas fa-clock me-1"></i>' + (elapsed != null ? Number(elapsed).toFixed(1) + 's' : '-') + '</span>');
         if (lastEvt) {
@@ -634,7 +634,7 @@ async function syncFavoriteAuthors() {
         if (statsEl && data && data.summary) {
             const s = data.summary || {};
             const pills = [];
-            pills.push('<span class="badge bg-light text-dark border"><i class="fas fa-folder-open me-1"></i>收藏夹 ' + escapeHtml(String(cfg.favcats || '0,1,2,3,4,5,6,7,8,9')) + '</span>');
+            pills.push('<span class="badge bg-light text-dark border"><i class="fas fa-folder-open me-1"></i>收藏夹 ' + escapeHtml(String(cfg.favcats || '0,1,9')) + '</span>');
             if (cfg.dry_run) pills.push('<span class="badge bg-warning text-dark"><i class="fas fa-eye me-1"></i>DRY-RUN 预览</span>');
             pills.push('<span class="badge bg-light text-dark border"><i class="fas fa-clock me-1"></i>' + elapsed + 's</span>');
             pills.push('<span class="badge bg-success text-white"><i class="fas fa-user-group me-1"></i>作者 ' + (s.unique_artists ?? 0) + '</span>');

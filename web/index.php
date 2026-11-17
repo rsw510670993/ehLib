@@ -118,7 +118,7 @@ $jsBase = is_dir(__DIR__ . '/assets/js') ? 'assets/js' : '../web/assets/js';
 <script src="<?= $jsBase ?>/compression.js?v=5"></script>
 <script src="<?= $jsBase ?>/reader.js?v=4"></script>
 <script src="<?= $jsBase ?>/export.js"></script>
-<script src="<?= $jsBase ?>/refresh_targets.js?v=5"></script>
+<script src="<?= $jsBase ?>/refresh_targets.js?v=6"></script>
 <script src="<?= $jsBase ?>/test_verify.js"></script>
 </body>
 </html>
