@@ -184,27 +184,16 @@
                         <button class="btn ghost sm icon-only" type="button" onclick="clearCrawlLog()" title="清理工作文件"><i class="fas fa-trash-can"></i></button>
                     </div>
 
-                    <div class="toolbar-row" style="margin-top:12px">
-                        <span class="toolbar-label">爬取分类</span>
-                        <div class="chips" id="crawl_category_tags">
-                            <button class="cat-tag active" data-cat="all" onclick="crawlToggleCategory(this)" style="--cat-color:#6d8bff">全部</button>
-                            <button class="cat-tag" data-cat="Doujinshi" onclick="crawlToggleCategory(this)" style="--cat-color:#e2565f">Doujinshi</button>
-                            <button class="cat-tag" data-cat="Manga" onclick="crawlToggleCategory(this)" style="--cat-color:#4a72c4">Manga</button>
-                            <button class="cat-tag" data-cat="Artist CG" onclick="crawlToggleCategory(this)" style="--cat-color:#8b5cc7">Artist CG</button>
-                            <button class="cat-tag" data-cat="Game CG" onclick="crawlToggleCategory(this)" style="--cat-color:#c07f34">Game CG</button>
-                            <button class="cat-tag" data-cat="Western" onclick="crawlToggleCategory(this)" style="--cat-color:#3f8a63">Western</button>
-                            <button class="cat-tag" data-cat="Non-H" onclick="crawlToggleCategory(this)" style="--cat-color:#7c8598">Non-H</button>
-                            <button class="cat-tag" data-cat="Image Set" onclick="crawlToggleCategory(this)" style="--cat-color:#3d8f9c">Image Set</button>
-                            <button class="cat-tag" data-cat="Cosplay" onclick="crawlToggleCategory(this)" style="--cat-color:#b7568f">Cosplay</button>
-                            <button class="cat-tag" data-cat="Asian Porn" onclick="crawlToggleCategory(this)" style="--cat-color:#8a6a4f">Asian Porn</button>
-                            <button class="cat-tag" data-cat="Misc" onclick="crawlToggleCategory(this)" style="--cat-color:#5b6b86">Misc</button>
+                    <div class="toolbar stacked" style="margin-top:12px">
+                        <div class="toolbar-row">
+                            <span class="toolbar-label">分类</span>
+                            <div class="chips" id="crawl_category_tags"></div>
                         </div>
-                    </div>
-
-                    <div class="toolbar-row">
-                        <span class="toolbar-label">爬取语言</span>
-                        <div class="chips" id="crawl_language_tags">
-                            <button class="cat-tag active" data-lang="all" onclick="crawlToggleLanguage(this)" style="--cat-color:#6d8bff">全部</button>
+                        <div class="toolbar-row">
+                            <span class="toolbar-label">语言</span>
+                            <div class="chips" id="crawl_language_tags">
+                                <button class="cat-tag active" data-lang="all" onclick="crawlToggleLanguage(this)" style="--cat-color:#6d8bff">全部</button>
+                            </div>
                         </div>
                     </div>
 

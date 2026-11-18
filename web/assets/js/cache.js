@@ -1,7 +1,7 @@
 // ─── Local Cache Index ───
 let _cacheResults = [];
 let _cachePage = 1;
-let _cachePerPage = 25;
+let _cachePerPage = 30;
 let _cacheTotal = 0;
 let _selectedIds = new Set();
 var CAT_COLORS = {
@@ -11,96 +11,106 @@ var CAT_COLORS = {
     'Misc': '#607d8b'
 };
 
-// ─── Category toggles (local cache) ───────────────────────
+// ─── Category chips (shared builder) ──────────────────────
+// 分类定义只此一份：key 是 exhentai 的英文分类键（传参/存库用），label 是中文显示名。
+// 缓存页与爬取页都调 buildCategoryTags()，避免两页各写一遍静态 HTML（爬取页以前还是英文）。
+var CATEGORY_DEFS = [
+    { key: 'Doujinshi',  label: '同人志',   color: '#e2565f' },
+    { key: 'Manga',      label: '漫画',     color: '#4a72c4' },
+    { key: 'Artist CG',  label: '艺术家CG', color: '#8b5cc7' },
+    { key: 'Game CG',    label: '游戏CG',   color: '#c07f34' },
+    { key: 'Western',    label: '西方',     color: '#3f8a63' },
+    { key: 'Non-H',      label: '非H',      color: '#7c8598' },
+    { key: 'Image Set',  label: '图集',     color: '#3d8f9c' },
+    { key: 'Cosplay',    label: '角色扮演', color: '#b7568f' },
+    { key: 'Asian Porn', label: '亚洲色情', color: '#8a6a4f' },
+    { key: 'Misc',       label: '其他',     color: '#5b6b86' }
+];
 
-function cacheToggleCategory(el) {
-    var allBtn = document.querySelector('#cache_category_tags .cat-tag[data-cat="all"]');
-    if (el.dataset.cat === 'all') {
-        var allActive = allBtn.classList.contains('active');
-        document.querySelectorAll('#cache_category_tags .cat-tag').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-        });
-    } else {
-        el.classList.toggle('active');
-        var allTags = document.querySelectorAll('#cache_category_tags .cat-tag[data-cat]:not([data-cat="all"])');
-        var activeTags = document.querySelectorAll('#cache_category_tags .cat-tag.active[data-cat]:not([data-cat="all"])');
-        if (activeTags.length === allTags.length) {
-            allBtn.classList.add('active');
-        } else {
-            allBtn.classList.remove('active');
-        }
-    }
-    // 显式触发：移除自动 cacheSearch()，等用户按"筛选"按钮或 Enter（符合 project_memory 偏好显式触发而非自动触发）
+// 幂等：同一个容器只构建一次。切页时 DOM 不销毁（section-hidden 只改 display），
+// 已构建的不重建，用户选中的分类状态因此不会被 loadCacheLanguages 之类的重复调用清掉。
+function buildCategoryTags(containerId, onToggleName) {
+    var box = document.getElementById(containerId);
+    if (!box || box.dataset.catBuilt === '1') return;
+    var html = '<button class="cat-tag active" data-cat="all" onclick="' + onToggleName + '(this)" style="--cat-color:#6d8bff">全部</button>';
+    CATEGORY_DEFS.forEach(function (c) {
+        html += '<button class="cat-tag" data-cat="' + c.key + '" onclick="' + onToggleName + '(this)" style="--cat-color:' + c.color + '">' + c.label + '</button>';
+    });
+    box.innerHTML = html;
+    box.dataset.catBuilt = '1';
 }
 
-function getCacheSelectedCategories() {
-    var allBtn = document.querySelector('#cache_category_tags .cat-tag[data-cat="all"]');
+function _catBox(containerId) {
+    return document.getElementById(containerId);
+}
+
+function _toggleCategoryChip(el, containerId) {
+    var box = _catBox(containerId);
+    if (!box || !el) return;
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
+    if (!allBtn) return;
+    if (el.dataset.cat === 'all') {
+        var allActive = allBtn.classList.contains('active');
+        box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.toggle('active', !allActive); });
+        return;
+    }
+    el.classList.toggle('active');
+    var allTags = box.querySelectorAll('.cat-tag[data-cat]:not([data-cat="all"])');
+    var activeTags = box.querySelectorAll('.cat-tag.active[data-cat]:not([data-cat="all"])');
+    allBtn.classList.toggle('active', activeTags.length === allTags.length);
+}
+
+function _selectedCategoryKeys(containerId) {
+    var box = _catBox(containerId);
+    if (!box) return null;
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
     if (allBtn && allBtn.classList.contains('active')) return null;
     var cats = [];
-    document.querySelectorAll('#cache_category_tags .cat-tag.active[data-cat]').forEach(function(t) {
+    box.querySelectorAll('.cat-tag.active[data-cat]').forEach(function (t) {
         if (t.dataset.cat !== 'all') cats.push(t.dataset.cat);
     });
     return cats.length > 0 ? cats : null;
 }
 
+// ─── Category toggles (local cache) ───────────────────────
+
+function cacheToggleCategory(el) { _toggleCategoryChip(el, 'cache_category_tags'); }
+function getCacheSelectedCategories() { return _selectedCategoryKeys('cache_category_tags'); }
 function resetCacheCategories() {
-    document.querySelectorAll('#cache_category_tags .cat-tag').forEach(function(t) { t.classList.add('active'); });
+    var box = _catBox('cache_category_tags');
+    if (!box) return;
+    box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.add('active'); });
 }
 
 // ─── Category toggles (crawl) ─────────────────────────────
 
-function crawlToggleCategory(el) {
-    var allBtn = document.querySelector('#crawl_category_tags .cat-tag[data-cat="all"]');
-    if (el.dataset.cat === 'all') {
-        var allActive = allBtn.classList.contains('active');
-        document.querySelectorAll('#crawl_category_tags .cat-tag').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-        });
-    } else {
-        el.classList.toggle('active');
-        var allTags = document.querySelectorAll('#crawl_category_tags .cat-tag[data-cat]:not([data-cat="all"])');
-        var activeTags = document.querySelectorAll('#crawl_category_tags .cat-tag.active[data-cat]:not([data-cat="all"])');
-        if (activeTags.length === allTags.length) {
-            allBtn.classList.add('active');
-        } else {
-            allBtn.classList.remove('active');
-        }
-    }
-}
-
-function getCrawlSelectedCategories() {
-    var allBtn = document.querySelector('#crawl_category_tags .cat-tag[data-cat="all"]');
-    if (allBtn && allBtn.classList.contains('active')) return null;
-    var cats = [];
-    document.querySelectorAll('#crawl_category_tags .cat-tag.active[data-cat]').forEach(function(t) {
-        if (t.dataset.cat !== 'all') cats.push(t.dataset.cat);
-    });
-    return cats.length > 0 ? cats : null;
-}
+function crawlToggleCategory(el) { _toggleCategoryChip(el, 'crawl_category_tags'); }
+function getCrawlSelectedCategories() { return _selectedCategoryKeys('crawl_category_tags'); }
 
 // 将分类列表应用到爬取标签组（书签恢复用）
 function _applyCrawlCategoryTags(cats) {
-    var sel = '#crawl_category_tags';
-    document.querySelectorAll(sel + ' .cat-tag').forEach(function(t) { t.classList.remove('active'); });
+    var box = _catBox('crawl_category_tags');
+    if (!box) return;
+    box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.remove('active'); });
     if (!cats || cats.length === 0) {
-        document.querySelectorAll(sel + ' .cat-tag').forEach(function(t) { t.classList.add('active'); });
+        box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.add('active'); });
         return;
     }
-    cats.forEach(function(c) {
-        var btn = document.querySelector(sel + ' .cat-tag[data-cat="' + c + '"]');
+    cats.forEach(function (c) {
+        var btn = box.querySelector('.cat-tag[data-cat="' + c + '"]');
         if (btn) btn.classList.add('active');
     });
-    var allBtn = document.querySelector(sel + ' .cat-tag[data-cat="all"]');
-    var allTags = document.querySelectorAll(sel + ' .cat-tag[data-cat]:not([data-cat="all"])');
-    var activeTags = document.querySelectorAll(sel + ' .cat-tag.active[data-cat]:not([data-cat="all"])');
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
+    var allTags = box.querySelectorAll('.cat-tag[data-cat]:not([data-cat="all"])');
+    var activeTags = box.querySelectorAll('.cat-tag.active[data-cat]:not([data-cat="all"])');
     if (allBtn && activeTags.length === allTags.length) allBtn.classList.add('active');
 }
 
 // ─── Language tags (shared builder) ───────────────────────
 // 常用语种固定显示在折叠栏外（speechless 在外，english 收进折叠栏）
 var LANG_PRIORITY = ['japanese', 'chinese', 'speechless', 'text cleaned'];
-// 默认选中：中日+speechless+text cleaned
-var LANG_DEFAULTS = ['japanese', 'chinese', 'speechless', 'text cleaned'];
+// 默认不选（与分类一致：全部=不过滤）；需要过滤时再逐个点选
+var LANG_DEFAULTS = [];
 
 async function _fetchSiteLanguages() {
     try {
@@ -132,7 +142,7 @@ function _buildLanguageTags(container, langs, stateSet, onToggle) {
     var allBtn = document.createElement('button');
     allBtn.className = 'cat-tag';
     allBtn.dataset.lang = 'all';
-    allBtn.style.setProperty('--cat-color', '#0d6efd');
+    allBtn.style.setProperty('--cat-color', '#6d8bff');
     allBtn.textContent = '全部';
     allBtn.onclick = function() { onToggle(this); };
     container.appendChild(allBtn);
@@ -175,25 +185,26 @@ function _buildLanguageTags(container, langs, stateSet, onToggle) {
         wrapper.appendChild(content);
         container.appendChild(wrapper);
     }
+    _syncLanguageAllState(container);
 }
 
-// 同步「全部」按钮点亮状态
+// 同步「全部」按钮点亮状态：空选择 = 不过滤 = 全部
 function _syncLanguageAllState(container) {
     var allBtn = container.querySelector('.cat-tag[data-lang="all"]');
     if (!allBtn) return;
     var allTags = container.querySelectorAll('.cat-tag[data-lang]:not([data-lang="all"])');
     var activeTags = container.querySelectorAll('.cat-tag.active[data-lang]:not([data-lang="all"])');
-    allBtn.classList.toggle('active', allTags.length > 0 && activeTags.length === allTags.length);
+    allBtn.classList.toggle('active', activeTags.length === 0 || activeTags.length === allTags.length);
 }
 
 function _toggleLanguageTag(el, container, stateSet) {
     if (el.dataset.lang === 'all') {
-        var allActive = el.classList.contains('active');
+        // 「全部」= 清空筛选（不过滤），自身保持点亮
         stateSet.clear();
-        container.querySelectorAll('.cat-tag[data-lang]').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-            if (!allActive && t.dataset.lang !== 'all') stateSet.add(t.dataset.lang);
+        container.querySelectorAll('.cat-tag[data-lang]:not([data-lang="all"])').forEach(function(t) {
+            t.classList.remove('active');
         });
+        el.classList.add('active');
     } else {
         el.classList.toggle('active');
         if (el.classList.contains('active')) stateSet.add(el.dataset.lang);
@@ -202,7 +213,7 @@ function _toggleLanguageTag(el, container, stateSet) {
     }
 }
 
-// 重置为默认语种（中日+speechless+text cleaned）并同步 DOM
+// 重置为默认语种（默认空=不过滤）并同步 DOM
 function _resetLanguageTags(container, stateSet) {
     stateSet.clear();
     LANG_DEFAULTS.forEach(function(l) { stateSet.add(l); });
@@ -241,7 +252,8 @@ function resetCacheLanguage() {
 }
 
 async function loadCacheLanguages() {
-    // 默认中日+speechless+text cleaned 在 fetch 前就设置好，loadCachePage 能立刻生效
+    buildCategoryTags('cache_category_tags', 'cacheToggleCategory');
+    // 默认不选（空=不过滤），在 fetch 前就设置好，loadCachePage 能立刻生效
     _cacheLanguages = new Set(LANG_DEFAULTS);
     var langs = await _fetchSiteLanguages();
     _buildLanguageTags(document.getElementById('cache_language_tags'), langs, _cacheLanguages, cacheToggleLanguage);
@@ -261,6 +273,7 @@ function getCrawlSelectedLanguages() {
 }
 
 async function loadCrawlLanguages() {
+    buildCategoryTags('crawl_category_tags', 'crawlToggleCategory');
     _crawlLanguages = new Set(LANG_DEFAULTS);
     var langs = await _fetchSiteLanguages();
     _buildLanguageTags(document.getElementById('crawl_language_tags'), langs, _crawlLanguages, crawlToggleLanguage);
@@ -531,8 +544,19 @@ function renderCachePagination() {
         '<input type="number" class="form-control" id="cache_page_jump" value="' + _cachePage + '" min="1" max="' + totalPages + '" onkeydown="if(event.key===\'Enter\')cacheJumpPage(' + totalPages + ')">' +
         '<button type="button" class="btn btn-outline-primary" onclick="cacheJumpPage(' + totalPages + ')">确定</button>' +
         '</div>';
+    html += '<div class="d-flex align-items-center gap-1 text-nowrap"><span class="text-muted small">每页</span>' +
+        '<div class="btn-group btn-group-sm" role="group" aria-label="每页显示数量">' +
+        '<button type="button" class="btn ' + (_cachePerPage === 30 ? 'btn-primary' : 'btn-outline-secondary') + '" onclick="setCachePerPage(30)">30</button>' +
+        '<button type="button" class="btn ' + (_cachePerPage === 60 ? 'btn-primary' : 'btn-outline-secondary') + '" onclick="setCachePerPage(60)">60</button>' +
+        '</div></div>';
     html += '</div>';
     el.innerHTML = html;
+}
+
+// 每页数量切换：30 与 60 都能被 2/3/5/6 列整除（4 列只有 60 整除），故两档并存
+function setCachePerPage(n) {
+    _cachePerPage = n;
+    loadCachePage(1);
 }
 
 function cacheJumpPage(totalPages) {
