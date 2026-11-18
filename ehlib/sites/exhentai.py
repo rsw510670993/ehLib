@@ -12,7 +12,7 @@ from ehlib.core.session_manager import SessionManager
 from ehlib.models.schemas import Gallery, Tag
 from ehlib.sites.base import SiteBase
 from ehlib.translate.tag_translator import TagTranslator
-from ehlib.utils.helpers import extract_tag_match_keys_from_href, parse_exhentai_url
+from ehlib.utils.helpers import extract_tag_match_keys_from_href, parse_exhentai_url, thumb_db_path
 from ehlib.utils.image_compression import ImageCompressor
 from ehlib.utils.logger import get_logger
 
@@ -163,7 +163,7 @@ class ExhentaiSite(SiteBase):
             resp = await client.get(cover_url)
             resp.raise_for_status()
             saved_path = await to_thread(self._image_compressor.save_page_bytes, resp.content, dest)
-            thumb_path = str(saved_path.resolve())
+            thumb_path = thumb_db_path(saved_path)
         return artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json
 
     async def verify_gallery(self, source_id: str, thumbs_dir: str, old_cover_url: str = "", old_thumb_path: str = "") -> dict:
@@ -208,15 +208,15 @@ class ExhentaiSite(SiteBase):
             dest = Path(thumbs_dir) / f"{safe}.{ext}"
             current_thumb = Path(old_thumb_path) if old_thumb_path else None
             if cover_url == old_cover_url and current_thumb and current_thumb.is_file():
-                thumb_path = str(current_thumb.resolve())
+                thumb_path = thumb_db_path(current_thumb)
             elif cover_url == old_cover_url and dest.is_file():
-                thumb_path = str(dest.resolve())
+                thumb_path = thumb_db_path(dest)
             else:
                 client = await self._session.get_client(self.name)
                 resp = await client.get(cover_url)
                 resp.raise_for_status()
                 saved_path = await to_thread(self._image_compressor.save_page_bytes, resp.content, dest)
-                thumb_path = str(saved_path.resolve())
+                thumb_path = thumb_db_path(saved_path)
 
         new["cover_url"] = cover_url
         new["thumb_path"] = thumb_path

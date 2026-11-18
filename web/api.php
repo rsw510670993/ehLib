@@ -1035,6 +1035,19 @@ function _dir_total_bytes($dir, $timeout_ms = 3000) {
 }
 
 // ——— SQLite 连接通用初始化：读优化 PRAGMA + search_cache 复合索引幂等创建（缓存吞吐 1 万→100 万行都能稳在 <150ms）
+function _thumb_abs_path($thumb_path) {
+    // thumb_path 可能是三种形态：NAS 绝对路径 /volume1/...、Windows 绝对路径（含 UNC）、
+    // 以及 python 侧新写入的「相对项目根」路径 data/thumbs/...。相对路径按 $root 拼。
+    global $root;
+    $p = trim((string)$thumb_path);
+    if ($p === '') return '';
+    $is_abs = (strpos($p, '/') === 0)
+        || (bool)preg_match('#^[A-Za-z]:[\\\\/]#', $p)
+        || (strpos($p, '\\\\') === 0);
+    if ($is_abs) return $p;
+    return rtrim((string)$root, '/') . '/' . ltrim($p, '/');
+}
+
 function _open_sqlite($db_path) {
     $pdo = new PDO('sqlite:' . $db_path);
     $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
@@ -1611,7 +1624,7 @@ try {
                 $stmt->execute([$source, $source_id]);
                 $row = $stmt->fetch();
                 if (!$row || empty($row['thumb_path'])) error_exit('Thumb not found');
-                $thumb_path = (string)$row['thumb_path'];
+                $thumb_path = _thumb_abs_path((string)$row['thumb_path']);
                 // ——— 安全：防止 DB 里被注入 .. / \ / Windows 绝对路径穿越
                 //     1. realpath 解析后必须以真实的 data_dir 根开头
                 //     2. 扩展名白名单 jpg/jpeg/png/gif/webp/avif 只允许图片
@@ -2279,7 +2292,7 @@ try {
                         $seen_keys[$k] = true;
                         if ($extra_probe_pages > 0) $extra_rows_cursor++;
                         $thumb_url = '';
-                        $thumb_path = $row['thumb_path'] ?? '';
+                        $thumb_path = _thumb_abs_path($row['thumb_path'] ?? '');
                         if ($thumb_path && is_file($thumb_path)) {
                             $thumb_url = 'api.php?action=serve_cache_thumb&source=' . urlencode($source) . '&source_id=' . urlencode($source_id);
                         }

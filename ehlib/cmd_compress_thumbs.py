@@ -1,3 +1,4 @@
+from ehlib.utils.helpers import thumb_db_path
 import argparse
 import json
 import sqlite3
@@ -118,7 +119,7 @@ def compress_thumbnails(
                                     conn.execute(
                                         "UPDATE search_cache SET thumb_path=? "
                                         "WHERE source=? AND source_id=?",
-                                        (str(target_path.resolve()), source, source_id),
+                                        (thumb_db_path(target_path), source, source_id),
                                     )
                             if rows:
                                 conn.commit()

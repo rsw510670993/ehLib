@@ -96,3 +96,28 @@ def format_file_size(size_bytes: int) -> str:
             return f"{size_bytes:.1f} {unit}"
         size_bytes /= 1024
     return f"{size_bytes:.1f} TB"
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def thumb_db_path(path) -> str:
+    """把缩略图的文件系统路径转成写库用的「相对项目根」路径。
+
+    为什么不用绝对路径：这份库同时被 NAS 的 PHP 和 Windows 端的 Python 使用。
+    .resolve() 在 NAS 上得到 /volume1/web/ehLib/...，在 Windows 共享盘上却变成
+    \\\\DiskStation\\web\\ehLib\\...（UNC），NAS 的 PHP realpath 认不出 UNC，
+    封面就会整批变空白。存相对路径，由调用方按各自的根目录拼接即可跨平台通用。
+    """
+    raw = str(path or "")
+    if not raw:
+        return ""
+    try:
+        resolved = Path(raw).resolve()
+        try:
+            rel = resolved.relative_to(_PROJECT_ROOT)
+            return str(rel).replace("\\", "/")
+        except ValueError:
+            return str(resolved).replace("\\", "/")
+    except Exception:
+        return raw.replace("\\", "/")
