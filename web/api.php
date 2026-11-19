@@ -2061,6 +2061,25 @@ try {
                 if ($ex_sid_count > 0) {
                     $where .= " AND (sc.source, sc.source_id) NOT IN (SELECT source, source_id FROM excluded_sids)";
                 }
+                // ————— 黑名单下推到 SQL：COUNT 与分页必须用同一套条件，否则 total 偏大 → 尾部整页空白。
+                //   PHP 正则版只能全表扫描（1.4 万行在 SMB 上要 17-19s，翻页不可用），这里用 LIKE 近似：
+                //   比正则略宽（可能多排除含该子串的极少数行），换来走索引的毫秒级分页。
+                foreach ($bl_rows as $bl) {
+                    $bl_tv = trim($bl['tag_value'] ?? '');
+                    if ($bl_tv === '') continue;
+                    $bl_tt = trim($bl['tag_type'] ?? '');
+                    $bl_like = '%' . $bl_tv . '%';
+                    if ($bl_tt === '' || $bl_tt === '*') {
+                        $where .= " AND NOT (sc.artist LIKE ? OR sc.tags LIKE ? OR sc.tags_cn LIKE ?)";
+                        $params[] = $bl_like; $params[] = $bl_like; $params[] = $bl_like;
+                    } elseif ($bl_tt === 'artist' || $bl_tt === 'group' || $bl_tt === 'author') {
+                        $where .= " AND NOT (sc.artist LIKE ?)";
+                        $params[] = $bl_like;
+                    } else {
+                        $where .= " AND NOT (sc.tags LIKE ? OR sc.tags_cn LIKE ?)";
+                        $params[] = $bl_like; $params[] = $bl_like;
+                    }
+                }
                 $ex_part_count = (int)$pdo->query("SELECT COUNT(*) FROM excluded_participants")->fetchColumn();
                 if ($ex_part_count > 0) {
                     $where .= " AND sc.artist NOT IN (SELECT name FROM excluded_participants WHERE kind='artist')";
@@ -2197,62 +2216,11 @@ try {
                     $count_stmt = $pdo->prepare($count_query);
                     $count_stmt->execute($params);
                     $total_raw = (int)$count_stmt->fetchColumn();
-                    if (!empty($bl_rows)) {
-                        // 拉 前 (offset + per_page) 行即可（SQL ORDER 已保证 uploaded_at DESC 稳定）
-                        $limit_top = $offset + $per_page;
-                        $all_query = "SELECT sc.source_id, sc.title, sc.title_jp, sc.category, sc.language, sc.group_name,
-                                             sc.tags, sc.tags_cn, sc.total_pages, sc.artist, sc.uploaded_at,
-                                             sc.crawled_at, sc.thumb_path, sc.searched_at,
-                                             CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local
-                                      FROM search_cache sc
-                                      $where
-                                      ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC
-                                      LIMIT $limit_top";
-                        $stmt = $pdo->prepare($all_query);
-                        $stmt->execute($params);
-                        $top_rows = $stmt->fetchAll();
-                        $bl_content_preg = $bl_content_regexp !== '' ? '/' . str_replace('/', '\\/', $bl_content_regexp) . '/ui' : '';
-                        $bl_artist_preg  = $bl_artist_regexp  !== '' ? '/' . str_replace('/', '\\/', $bl_artist_regexp)  . '/ui' : '';
-                        $bl_any_preg     = $bl_any_regexp     !== '' ? '/' . str_replace('/', '\\/', $bl_any_regexp)     . '/ui' : '';
-                        // 我们需要 offset..offset+per_page 这段中"剩余的非黑名单行"，但黑名单命中的会被跳过，实际可能不够一页 → 若不够再继续取下一页补充（最多补 10 页限制）
-                        $kept = [];
-                        $pages_probe = 0;
-                        $probe_offset = count($top_rows);
-                        $target_end = $offset + $per_page;
-                        while (count($kept) < $target_end && $pages_probe < 10) {
-                            if (!empty($top_rows)) {
-                                $this_batch = $top_rows;
-                                $top_rows = [];
-                            } else {
-                                $q = $all_query . " OFFSET $probe_offset";
-                                $stmt2 = $pdo->prepare($q);
-                                $stmt2->execute($params);
-                                $this_batch = $stmt2->fetchAll();
-                                $probe_offset += count($this_batch);
-                            }
-                            if (empty($this_batch)) break;
-                            $pages_probe++;
-                            foreach ($this_batch as $r) {
-                                $tags = (string)($r['tags'] ?? '');
-                                $tags_cn = (string)($r['tags_cn'] ?? '');
-                                $art = (string)($r['artist'] ?? '');
-                                $hits_bl = false;
-                                if ($bl_artist_preg  !== '' && @preg_match($bl_artist_preg, $art) === 1) $hits_bl = true;
-                                if (!$hits_bl && $bl_content_preg !== '' && (@preg_match($bl_content_preg, $tags) === 1 || @preg_match($bl_content_preg, $tags_cn) === 1)) $hits_bl = true;
-                                if (!$hits_bl && $bl_any_preg     !== '' && (@preg_match($bl_any_preg, $tags) === 1 || @preg_match($bl_any_preg, $tags_cn) === 1 || @preg_match($bl_any_preg, $art) === 1)) $hits_bl = true;
-                                if (!$hits_bl) $kept[] = $r;
-                                if (count($kept) >= $target_end) break 2;
-                            }
-                        }
-                        $total = $total_raw; // 不再做全表精确 count（REGEXP 全表代价太高）；若需要精确 total 可在下一次大翻页时做一次
-                        $rows = array_slice($kept, $offset, $per_page);
-                    } else {
                         $total = $total_raw;
                         $data_query = "SELECT sc.*, CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local FROM search_cache sc $where ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC LIMIT $per_page OFFSET $offset";
                         $stmt = $pdo->prepare($data_query);
                         $stmt->execute($params);
                         $rows = $stmt->fetchAll();
-                    }
                 }
 
                 $results = [];
@@ -2325,7 +2293,7 @@ try {
                         if (count($results) >= $per_page) { $need_more = false; break; }
                     }
                     if (count($results) >= $per_page) break;
-                    if (($has_keyword_cond && !empty($php_token_matchers)) || !empty($bl_rows)) break;
+                    if ($has_keyword_cond && !empty($php_token_matchers)) break;
                     // 当前批次没攒够一页 → 进入下一轮补拉
                     $extra_probe_pages++;
                     if ($extra_probe_pages > 0) {
