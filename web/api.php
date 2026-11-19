@@ -816,7 +816,72 @@ function &_t_get_translation_static() {
     $bundle = ['loaded' => &$loaded, 'ns_map' => &$ns_map, 'ns_alias' => &$ns_alias];
     return $bundle;
 }
+// 翻译表已物化到 SQLite（tag_translation，43011 行）：单次查询 ~0.05ms，
+// 取代每次请求 json_decode 4MB + 43011 次别名预处理（实测 500-600ms）。
+function _t_db_ready() {
+    static $ready = null;
+    if ($ready !== null) return $ready;
+    try {
+        $pdo = _pdo();
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tag_translation (namespace TEXT NOT NULL, tag_key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (namespace, tag_key))");
+        $ready = ((int)$pdo->query("SELECT COUNT(*) FROM tag_translation")->fetchColumn()) > 0;
+    } catch (Exception $e) {
+        $ready = false;
+    }
+    return $ready;
+}
+
+function _t_lookup_db($ns, $name) {
+    static $stmt = null;
+    $alias = ['category' => 'reclass'];
+    $lookup_ns = $alias[$ns] ?? $ns;
+    $name = (string)$name;
+    if ($name === '') return null;
+    try {
+        if ($stmt === null) {
+            $pdo = _pdo();
+            $stmt = $pdo->prepare("SELECT name FROM tag_translation WHERE namespace=? AND tag_key=? LIMIT 1");
+        }
+        $key = strtolower(trim($name));
+        if ($key !== '') {
+            $stmt->execute([$lookup_ns, $key]);
+            $v = $stmt->fetchColumn();
+            if ($v !== false && $v !== null && $v !== '') return (string)$v;
+            // reclass 在翻译表里是 artistcg / gamecg 这种去空格写法
+            if ($lookup_ns === 'reclass') {
+                $compact = str_replace(' ', '', $key);
+                if ($compact !== $key) {
+                    $stmt->execute([$lookup_ns, $compact]);
+                    $v = $stmt->fetchColumn();
+                    if ($v !== false && $v !== null && $v !== '') return (string)$v;
+                }
+            }
+        }
+        foreach (_t_split_aliases($name) as $a) {
+            $ak = strtolower(trim((string)$a));
+            if ($ak === '' || $ak === $key) continue;
+            $stmt->execute([$lookup_ns, $ak]);
+            $v = $stmt->fetchColumn();
+            if ($v !== false && $v !== null && $v !== '') return (string)$v;
+        }
+    } catch (Exception $e) {
+        return null;
+    }
+    return null;
+}
+
 function _t_translate_single($ns, $name, $extra_aliases = null) {
+    if (_t_db_ready()) {
+        $cn = _t_lookup_db($ns, $name);
+        if ($cn !== null && $cn !== '') return $cn;
+        if (is_array($extra_aliases)) {
+            foreach ($extra_aliases as $a) {
+                $cn = _t_lookup_db($ns, (string)$a);
+                if ($cn !== null && $cn !== '') return $cn;
+            }
+        }
+        return null;
+    }
     $bundle = &_t_get_translation_static();
     $ns_map = &$bundle['ns_map'];
     $ns_alias = &$bundle['ns_alias'];
@@ -1035,6 +1100,59 @@ function _dir_total_bytes($dir, $timeout_ms = 3000) {
 }
 
 // ——— SQLite 连接通用初始化：读优化 PRAGMA + search_cache 复合索引幂等创建（缓存吞吐 1 万→100 万行都能稳在 <150ms）
+// ————— 黑名单命中物化表 —————
+// cache_search 需要在 SQL 里排除 tag_blacklist 命中的行。直接用 LIKE '%x%' 无法走索引，
+// 1.45 万行下 COUNT 要 2.3s（实测）；改成把命中行物化成黑名单表 + NOT EXISTS，
+// COUNT 降到 ~28ms、深页 ~35ms。规则或数据量变化时重建（一次约 0.5s）。
+function _bl_like_conditions($bl_rows) {
+    $conds = [];
+    foreach ($bl_rows as $bl) {
+        $tv = trim($bl['tag_value'] ?? '');
+        if ($tv === '') continue;
+        $tt = trim($bl['tag_type'] ?? '');
+        $like = "'%" . str_replace("'", "''", $tv) . "%'";
+        if ($tt === '' || $tt === '*') {
+            $conds[] = "(artist LIKE $like OR tags LIKE $like OR tags_cn LIKE $like)";
+        } elseif ($tt === 'artist' || $tt === 'group' || $tt === 'author') {
+            $conds[] = "(artist LIKE $like)";
+        } else {
+            $conds[] = "(tags LIKE $like OR tags_cn LIKE $like)";
+        }
+    }
+    return implode(' OR ', $conds);
+}
+
+function _ensure_blacklist_hits($pdo, $bl_rows) {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits (source TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (source, source_id))");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits_meta (k TEXT PRIMARY KEY, v TEXT)");
+    $fp = md5(json_encode($bl_rows));
+    $meta = [];
+    try { $meta = $pdo->query("SELECT k, v FROM blacklist_hits_meta")->fetchAll(PDO::FETCH_KEY_PAIR); } catch (Exception $e) { $meta = []; }
+    $cache_count = (int)$pdo->query("SELECT COUNT(*) FROM search_cache")->fetchColumn();
+    $prev_count = isset($meta['cache_count']) ? (int)$meta['cache_count'] : -999999;
+    // 规则变了 → 重建；新增/删除的缓存行超过阈值 → 重建（阈值避免爬取过程中每个请求都重建）
+    $need = ((string)($meta['fp'] ?? '') !== $fp) || (abs($cache_count - $prev_count) > 100);
+    if (!$need) return $fp;
+    $cond = _bl_like_conditions($bl_rows);
+    $pdo->beginTransaction();
+    try {
+        $pdo->exec("DELETE FROM blacklist_hits");
+        if ($cond !== '') {
+            $pdo->exec("INSERT OR REPLACE INTO blacklist_hits (source, source_id) SELECT source, source_id FROM search_cache WHERE $cond");
+        }
+        $hits = (int)$pdo->query("SELECT COUNT(*) FROM blacklist_hits")->fetchColumn();
+        $up = $pdo->prepare("INSERT OR REPLACE INTO blacklist_hits_meta (k, v) VALUES (?, ?)");
+        $up->execute(['fp', $fp]);
+        $up->execute(['cache_count', (string)$cache_count]);
+        $up->execute(['hits', (string)$hits]);
+        $up->execute(['built_at', date('c')]);
+        $pdo->commit();
+    } catch (Exception $e) {
+        $pdo->rollBack();
+    }
+    return $fp;
+}
+
 function _thumb_abs_path($thumb_path) {
     // thumb_path 可能是三种形态：NAS 绝对路径 /volume1/...、Windows 绝对路径（含 UNC）、
     // 以及 python 侧新写入的「相对项目根」路径 data/thumbs/...。相对路径按 $root 拼。
@@ -2061,24 +2179,11 @@ try {
                 if ($ex_sid_count > 0) {
                     $where .= " AND (sc.source, sc.source_id) NOT IN (SELECT source, source_id FROM excluded_sids)";
                 }
-                // ————— 黑名单下推到 SQL：COUNT 与分页必须用同一套条件，否则 total 偏大 → 尾部整页空白。
-                //   PHP 正则版只能全表扫描（1.4 万行在 SMB 上要 17-19s，翻页不可用），这里用 LIKE 近似：
-                //   比正则略宽（可能多排除含该子串的极少数行），换来走索引的毫秒级分页。
-                foreach ($bl_rows as $bl) {
-                    $bl_tv = trim($bl['tag_value'] ?? '');
-                    if ($bl_tv === '') continue;
-                    $bl_tt = trim($bl['tag_type'] ?? '');
-                    $bl_like = '%' . $bl_tv . '%';
-                    if ($bl_tt === '' || $bl_tt === '*') {
-                        $where .= " AND NOT (sc.artist LIKE ? OR sc.tags LIKE ? OR sc.tags_cn LIKE ?)";
-                        $params[] = $bl_like; $params[] = $bl_like; $params[] = $bl_like;
-                    } elseif ($bl_tt === 'artist' || $bl_tt === 'group' || $bl_tt === 'author') {
-                        $where .= " AND NOT (sc.artist LIKE ?)";
-                        $params[] = $bl_like;
-                    } else {
-                        $where .= " AND NOT (sc.tags LIKE ? OR sc.tags_cn LIKE ?)";
-                        $params[] = $bl_like; $params[] = $bl_like;
-                    }
+                // ————— 黑名单用物化表排除：COUNT 与分页同源，且能走索引。
+                //   直接用 LIKE 的话 1.45 万行 COUNT 要 2.3s；物化成 blacklist_hits + NOT EXISTS 后约 28ms。
+                if (!empty($bl_rows)) {
+                    _ensure_blacklist_hits($pdo, $bl_rows);
+                    $where .= " AND NOT EXISTS (SELECT 1 FROM blacklist_hits b WHERE b.source=sc.source AND b.source_id=sc.source_id)";
                 }
                 $ex_part_count = (int)$pdo->query("SELECT COUNT(*) FROM excluded_participants")->fetchColumn();
                 if ($ex_part_count > 0) {
@@ -2222,7 +2327,6 @@ try {
                         $stmt->execute($params);
                         $rows = $stmt->fetchAll();
                 }
-
                 $results = [];
                 $seen_keys = [];
                 // ——— seen_keys 兜底判重 + 缺失补足机制（保证返回永远满 per_page，避免判重丢弃后缺行）
