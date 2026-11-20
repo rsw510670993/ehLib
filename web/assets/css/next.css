@@ -1424,7 +1424,7 @@ body.modal-open { overflow: hidden; }
 }
 
 /* 缓存页沿用图库的页数标记：放在封面里，纯标记不可点（不压信息区按钮行） */
-#cache_grid .gallery-card .cache-page-count { cursor: pointer; }
+#cache_grid .gallery-card .cache-page-count { cursor: pointer; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 #cache_grid .gallery-card .cache-page-count:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #cache_grid .gallery-card .cache-page-count:active { transform: none; }
 @media (max-width: 639px) {

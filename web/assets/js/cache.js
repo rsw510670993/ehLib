@@ -491,7 +491,7 @@ function renderCacheGrid() {
                 thumbHtml +
                 '<div class="delete-overlay"><button class="btn btn-sm btn-dark py-0 px-1" style="font-size:.7rem;line-height:1.4" onclick="event.stopPropagation();cacheDeleteItem(\'' + escapedSid + '\')" title="删除缓存"><i class="fas fa-trash-alt"></i></button></div>' +
                 // 沿用图库 F4 的页数标记：封面右下大字实底胶囊（纯标记，不可点）
-                '<span class="gallery-page-count cache-page-count" role="button" tabindex="0" aria-expanded="false" aria-label="展开明细（共 ' + (g.total_pages || 0) + ' 页）" title="展开明细" onclick="toggleCacheCardOpen(event,this)" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();toggleCacheCardOpen(event,this);}">' + (g.total_pages || 0) + '<small>页</small></span>' +
+                '<span class="gallery-page-count cache-page-count" role="button" tabindex="0" data-idx="' + idx + '" aria-expanded="false" aria-label="打开明细（长按展开信息，共 ' + (g.total_pages || 0) + ' 页）" title="打开明细（长按展开信息）" onpointerdown="cachePageCountDown(event,this)" onpointerup="cachePageCountUp(event,this)" onpointercancel="cachePageCountCancel(event,this)" onpointerleave="cachePageCountCancel(event,this)" oncontextmenu="return false" onclick="event.stopPropagation();event.preventDefault();" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();cachePageCountTap(this);}">' + (g.total_pages || 0) + '<small>页</small></span>' +
                 '</div>' +
                 '<div class="card-body px-2 py-1 card-info-body">' +
                 // 第 1~3 行：中文标题 + 日语标题，合占严格 3 行（主最多 2 行 / 副 1 行；无副时主占满 3 行）
@@ -819,6 +819,53 @@ function toggleCacheSelect(sid) {
 }
 
 // 点封面切换选中；点到盖板里的按钮/链接时放行（记忆教训：别用 stopPropagation 砍掉整卡入口）
+// 缓存卡页数胶囊：单击=打开详情弹窗；长按 500ms=展开/收起盖板（触屏看下载与原地址按钮）。
+// 用 pointer 事件统一鼠标与触摸；长按后抑制随后的单击；滚动导致的 pointercancel 只取消计时。
+var _pcTimer = null;
+var _pcLongPressed = false;
+var _pcEl = null;
+var _PC_LONG_MS = 500;
+
+function cachePageCountTap(el) {
+    var card = el && el.closest ? el.closest('.gallery-card') : null;
+    if (!card) return;
+    var idx = parseInt(el.dataset.idx, 10);
+    if (isNaN(idx)) return;
+    if (typeof showCacheDetail === 'function') showCacheDetail(idx);
+}
+
+function cachePageCountDown(ev, el) {
+    if (ev) {
+        ev.stopPropagation();
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    }
+    _pcEl = el;
+    _pcLongPressed = false;
+    if (_pcTimer) { clearTimeout(_pcTimer); }
+    _pcTimer = setTimeout(function () {
+        _pcTimer = null;
+        _pcLongPressed = true;
+        toggleCacheCardOpen(null, el);
+    }, _PC_LONG_MS);
+}
+
+function cachePageCountUp(ev, el) {
+    if (ev) ev.stopPropagation();
+    if (_pcTimer) { clearTimeout(_pcTimer); _pcTimer = null; }
+    if (_pcEl !== el) { _pcEl = null; return; }
+    var wasLong = _pcLongPressed;
+    _pcLongPressed = false;
+    _pcEl = null;
+    if (wasLong) return;   // 长按已处理，抑制单击
+    cachePageCountTap(el);
+}
+
+function cachePageCountCancel(ev, el) {
+    if (ev) ev.stopPropagation();
+    if (_pcTimer) { clearTimeout(_pcTimer); _pcTimer = null; }
+    if (_pcEl === el) { _pcEl = null; _pcLongPressed = false; }
+}
+
 // 缓存卡：点页数胶囊切换盖板（data-open）。触屏没有 hover，靠这个入口展开明细再点标题看详情；
 // 桌面点一下会把盖板钉住（鼠标移开不收起），再点收起。打开一张时互斥关闭其他卡。
 function toggleCacheCardOpen(ev, el) {
@@ -846,7 +893,7 @@ function toggleCacheCardOpen(ev, el) {
 }
 
 function cacheCardClick(ev, sid) {
-    if (ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,label')) return;
+    if (ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,label,.cache-page-count')) return;
     toggleCacheSelect(sid);
 }
 
