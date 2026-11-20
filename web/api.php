@@ -50,11 +50,11 @@ function _strict_token_safe($needle) {
     }
     return $safe;
 }
-/** Split query into AND tokens. Separators: [ , ; ， & ] + 双空格 */
+/** Split query into AND tokens. Separators: [ , ; ， & ] + 双空格 + CJK与任意词之间的单空格 */
 function _split_and_tokens($kw) {
     $raw = trim((string)$kw);
     if ($raw === '') return [];
-    $parts = preg_split('/[\s]*[,;，&][\s]*|[\s]{2,}/u', $raw);
+    $parts = preg_split('/[\s]*[,;，&][\s]*|[\s]{2,}|(?<=[^\x00-\x7F])[\s]+|[\s]+(?=[^\x00-\x7F])/u', $raw);
     $out = [];
     foreach ($parts as $p) {
         $t = trim((string)$p);
@@ -823,8 +823,7 @@ function _t_db_ready() {
     if ($ready !== null) return $ready;
     try {
         $pdo = _pdo();
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tag_translation (namespace TEXT NOT NULL, tag_key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (namespace, tag_key))");
-        $ready = ((int)$pdo->query("SELECT COUNT(*) FROM tag_translation")->fetchColumn()) > 0;
+        $ready = ($pdo->query("SELECT 1 FROM tag_translation LIMIT 1")->fetchColumn() !== false);
     } catch (Exception $e) {
         $ready = false;
     }
@@ -833,10 +832,13 @@ function _t_db_ready() {
 
 function _t_lookup_db($ns, $name) {
     static $stmt = null;
+    static $memo = [];
     $alias = ['category' => 'reclass'];
     $lookup_ns = $alias[$ns] ?? $ns;
     $name = (string)$name;
     if ($name === '') return null;
+    $memo_key = $lookup_ns . "\0" . strtolower(trim($name));
+    if (array_key_exists($memo_key, $memo)) return $memo[$memo_key];
     try {
         if ($stmt === null) {
             $pdo = _pdo();
@@ -846,14 +848,14 @@ function _t_lookup_db($ns, $name) {
         if ($key !== '') {
             $stmt->execute([$lookup_ns, $key]);
             $v = $stmt->fetchColumn();
-            if ($v !== false && $v !== null && $v !== '') return (string)$v;
+            if ($v !== false && $v !== null && $v !== '') return $memo[$memo_key] = (string)$v;
             // reclass 在翻译表里是 artistcg / gamecg 这种去空格写法
             if ($lookup_ns === 'reclass') {
                 $compact = str_replace(' ', '', $key);
                 if ($compact !== $key) {
                     $stmt->execute([$lookup_ns, $compact]);
                     $v = $stmt->fetchColumn();
-                    if ($v !== false && $v !== null && $v !== '') return (string)$v;
+                    if ($v !== false && $v !== null && $v !== '') return $memo[$memo_key] = (string)$v;
                 }
             }
         }
@@ -862,12 +864,12 @@ function _t_lookup_db($ns, $name) {
             if ($ak === '' || $ak === $key) continue;
             $stmt->execute([$lookup_ns, $ak]);
             $v = $stmt->fetchColumn();
-            if ($v !== false && $v !== null && $v !== '') return (string)$v;
+            if ($v !== false && $v !== null && $v !== '') return $memo[$memo_key] = (string)$v;
         }
     } catch (Exception $e) {
-        return null;
+        return $memo[$memo_key] = null;
     }
-    return null;
+    return $memo[$memo_key] = null;
 }
 
 function _t_translate_single($ns, $name, $extra_aliases = null) {
@@ -1123,8 +1125,6 @@ function _bl_like_conditions($bl_rows) {
 }
 
 function _ensure_blacklist_hits($pdo, $bl_rows) {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits (source TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (source, source_id))");
-    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits_meta (k TEXT PRIMARY KEY, v TEXT)");
     $fp = md5(json_encode($bl_rows));
     $meta = [];
     try { $meta = $pdo->query("SELECT k, v FROM blacklist_hits_meta")->fetchAll(PDO::FETCH_KEY_PAIR); } catch (Exception $e) { $meta = []; }
@@ -1133,6 +1133,8 @@ function _ensure_blacklist_hits($pdo, $bl_rows) {
     // 规则变了 → 重建；新增/删除的缓存行超过阈值 → 重建（阈值避免爬取过程中每个请求都重建）
     $need = ((string)($meta['fp'] ?? '') !== $fp) || (abs($cache_count - $prev_count) > 100);
     if (!$need) return $fp;
+    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits (source TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (source, source_id))");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS blacklist_hits_meta (k TEXT PRIMARY KEY, v TEXT)");
     $cond = _bl_like_conditions($bl_rows);
     $pdo->beginTransaction();
     try {
@@ -2060,50 +2062,14 @@ try {
             if (!is_file($db_path)) error_exit('Database not found');
             try {
                 $pdo = _pdo($db_path);
-                $pdo->sqliteCreateFunction('regexp', function ($pattern, $subject) {
-                    if ($pattern === null || $pattern === '') return 0;
-                    $p = @preg_match('/' . str_replace('/', '\\/', (string)$pattern) . '/ui' , (string)$subject);
-                    return $p === 1 ? 1 : 0;
-                }, 2);
 
-                // ————— 加载 tag_blacklist：(type, value) 命中任意即被排除（缓存浏览）
-                $pdo->exec("CREATE TABLE IF NOT EXISTS tag_blacklist (id INTEGER PRIMARY KEY AUTOINCREMENT, tag_type TEXT NOT NULL DEFAULT '', tag_value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', UNIQUE(tag_type, tag_value))");
-                $bl_rows = $pdo->query("SELECT DISTINCT tag_type, tag_value FROM tag_blacklist")->fetchAll();
-                $bl_content_patterns = [];   // 指定 type 的内容 tag，进入 content-tag pcre
-                $bl_artist_tokens = [];      // 作者黑名单 exact
-                $bl_any_patterns = [];       // 通配 type 兜底 strict match
-                foreach ($bl_rows as $bl) {
-                    $tv = trim($bl['tag_value'] ?? '');
-                    if ($tv === '') continue;
-                    $tt = trim($bl['tag_type'] ?? '');
-                    if ($tt === '' || $tt === '*') {
-                        $bl_artist_tokens[] = $tv;
-                        $p = _strict_token_safe($tv);
-                        if ($p !== '') $bl_any_patterns[] = $p;
-                    } elseif ($tt === 'artist' || $tt === 'group' || $tt === 'author') {
-                        $bl_artist_tokens[] = $tv;
-                    } else {
-                        $safe = _strict_token_safe($tv);
-                        if ($safe === '') continue;
-                        $type_lit = '"type"\s*:\s*"' . preg_quote($tt, '/') . '"';
-                        $name_hit = '"(?:name|name_cn)"\s*:\s*"[^"]*' . $safe . '[^"]*"';
-                        $bl_content_patterns[] = '\{' .
-                            '(?:[^{}]{0,320}' . $type_lit . '[^{}]{0,320}' . $name_hit .
-                            '|[^{}]{0,320}' . $name_hit . '[^{}]{0,320}' . $type_lit .
-                            ')[^{}]{0,320}\}';
-                    }
+                // ————— 加载 tag_blacklist：(type, value) 命中任意即被排除（通过物化表 blacklist_hits 在 SQL 层 NOT EXISTS 排除）
+                try {
+                    $bl_rows = $pdo->query("SELECT DISTINCT tag_type, tag_value FROM tag_blacklist")->fetchAll();
+                } catch (Exception $e) {
+                    $pdo->exec("CREATE TABLE IF NOT EXISTS tag_blacklist (id INTEGER PRIMARY KEY AUTOINCREMENT, tag_type TEXT NOT NULL DEFAULT '', tag_value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', UNIQUE(tag_type, tag_value))");
+                    $bl_rows = [];
                 }
-                $bl_artist_regexp = '';
-                if (!empty($bl_artist_tokens)) {
-                    $pats = [];
-                    foreach ($bl_artist_tokens as $at) {
-                        $p = _pattern_artist_col($at);
-                        if ($p !== '') $pats[] = $p;
-                    }
-                    $bl_artist_regexp = _merge_or_patterns($pats);
-                }
-                $bl_content_regexp = _merge_or_patterns($bl_content_patterns);
-                $bl_any_regexp = _merge_or_patterns($bl_any_patterns);
 
                 // Map old scope names to new ones (B.W.C.)
                 $search_fields_raw = $_GET['search_fields'] ?? 'all';
@@ -2120,67 +2086,24 @@ try {
                 } else {
                     $scope_list = ['title','author','tags','tags_cn'];
                 }
-                $scope_set = array_flip($scope_list);
 
-                // ————— Build per-token OR patterns + global AND lookahead —————
-                $needles_from_kw = [];
-                if ($artist !== '') $needles_from_kw = array_merge($needles_from_kw, _split_and_tokens($artist));
-                if ($title  !== '') $needles_from_kw = array_merge($needles_from_kw, _split_and_tokens($title));
-                $has_keyword_cond = !empty($needles_from_kw);
-
-                // 两阶段过滤（解决 41s 全表慢问题）：
-                //   阶段1. SQL 层用 LIKE 子串做廉价粗过滤 —— C 内建实现，比跨层 REGEXP 快 5-20 倍
-                //   阶段2. PHP 层用严格 strict_token + 非内容命名空间负向前瞻精确匹配，只扫阶段1的小候选集
-                $php_token_matchers = [];
-                if ($has_keyword_cond) {
-                    $kw_tokens = [];
-                    if ($artist !== '') {
-                        foreach (_split_and_tokens($artist) as $tok) $kw_tokens[] = [$tok, ['author']];
-                    }
-                    if ($title !== '') {
-                        foreach (_split_and_tokens($title) as $tok) $kw_tokens[] = [$tok, $scope_list];
-                    }
-                    foreach ($kw_tokens as [$tok, $t_scopes]) {
-                        $cols = [
-                            't'  => [], // sc.title
-                            'tj' => [], // sc.title_jp
-                            'a'  => [], // sc.artist
-                            'ta' => [], // sc.tags
-                            'tc' => [], // sc.tags_cn
-                        ];
-                        $t_set = array_flip($t_scopes);
-                        if (isset($t_set['title'])) {
-                            $cols['t'][]  = _pattern_title_col($tok);
-                            $cols['tj'][] = _pattern_title_col($tok);
-                        }
-                        if (isset($t_set['author'])) {
-                            $cols['a'][]  = _pattern_artist_col($tok);
-                            $cols['ta'][] = _pattern_json_author($tok);
-                            $cols['tc'][] = _pattern_json_author($tok);
-                        }
-                        if (isset($t_set['tags']))     $cols['ta'][] = _pattern_content_tag($tok);
-                        if (isset($t_set['tags_cn']))  $cols['tc'][] = _pattern_content_tag($tok);
-                        $token_checks = [];
-                        foreach ($cols as $field_key => $pats) {
-                            $m = _merge_or_patterns($pats);
-                            if ($m !== '') $token_checks[] = [$field_key, $m];
-                        }
-                        if (!empty($token_checks)) {
-                            $php_token_matchers[] = $token_checks;
-                        }
-                    }
+                $kw_like_tokens = [];
+                if ($artist !== '') {
+                    foreach (_split_and_tokens($artist) as $tok) $kw_like_tokens[] = [$tok, ['author']];
                 }
+                if ($title !== '') {
+                    foreach (_split_and_tokens($title) as $tok) $kw_like_tokens[] = [$tok, $scope_list];
+                }
+                $has_keyword_cond = !empty($kw_like_tokens);
 
                 $params = [];
                 $where = ' WHERE 1=1';
-                // ————— 阶段 0：精确排除（O(1) NOT IN 走 Index，避免重复获取模式下 fuzzy 无法根除的 males only / dickgirl / 伪娘）
-                //   加在所有 3 条查询（cand_base_query / all_query / data_query）共用的 $where 上，三条路径自动生效
+                // ————— 阶段 0：精确排除（O(1) NOT IN 走 Index）
                 $ex_sid_count = (int)$pdo->query("SELECT COUNT(*) FROM excluded_sids")->fetchColumn();
                 if ($ex_sid_count > 0) {
                     $where .= " AND (sc.source, sc.source_id) NOT IN (SELECT source, source_id FROM excluded_sids)";
                 }
                 // ————— 黑名单用物化表排除：COUNT 与分页同源，且能走索引。
-                //   直接用 LIKE 的话 1.45 万行 COUNT 要 2.3s；物化成 blacklist_hits + NOT EXISTS 后约 28ms。
                 if (!empty($bl_rows)) {
                     _ensure_blacklist_hits($pdo, $bl_rows);
                     $where .= " AND NOT EXISTS (SELECT 1 FROM blacklist_hits b WHERE b.source=sc.source AND b.source_id=sc.source_id)";
@@ -2207,142 +2130,131 @@ try {
                     }
                 }
 
-                // ——————— 阶段 1：SQL 廉价 LIKE 粗过滤，把无关行提前砍掉 ———————
-                // 去掉 LOWER / COALESCE：SQLite LIKE 默认 ASCII 大小写不敏感，NULL LIKE X 自动 FALSE
-                // 执行顺序严格保证：sc.source=? / sc.category IN ? / sc.language IN ? (等值/IN 可用索引) → LIKE AND (子串廉价 C 实现) → 绝对不把 REGEXP 放进 SQL WHERE
-                if ($has_keyword_cond && !empty($php_token_matchers)) {
+                // ——————— 纯 SQL 关键词/作者匹配（带 ESCAPE '\' 与 scope 区分，直接由 SQL COUNT + LIMIT/OFFSET 完成分页） ———————
+                if ($has_keyword_cond) {
                     $like_token_groups = [];
-                    $kw_like_tokens = [];
                     $escapeLike = function ($s) {
-                        return strtr($s, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']);
+                        return strtr((string)$s, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']);
                     };
-                    if ($artist !== '') {
-                        foreach (_split_and_tokens($artist) as $tok) $kw_like_tokens[] = [$tok, ['author']];
-                    }
-                    if ($title !== '') {
-                        foreach (_split_and_tokens($title) as $tok) $kw_like_tokens[] = [$tok, $scope_list];
-                    }
+                    // JSON 结构固定字段名/type 名：若搜索词恰为其子串，在 tags_cn 上附加 json_each 值核验避免误命中 JSON 键名
+                    $json_schema_noise = '"id": null, "type": "language|parody|character|group|artist|female|male|mixed|other|category|reclass|cosplayer|temp|location", "name": "", "match_keys": [], "name_cn": ""';
                     foreach ($kw_like_tokens as [$tok, $t_scopes]) {
-                        $needle_like = '%' . $escapeLike((string)$tok) . '%';
+                        $tok_str = (string)$tok;
+                        $variants = [$tok_str];
+                        // 含 _ 的词同时支持字面量 \_ 与空格分隔变体（兼容 sakida_saki -> sakida saki 及真实含 _ 的 yashiro_sousaku）
+                        if (strpos($tok_str, '_') !== false) {
+                            $sp_variant = trim((string)preg_replace('/_+/', ' ', $tok_str));
+                            if ($sp_variant !== '' && $sp_variant !== $tok_str) {
+                                $variants[] = $sp_variant;
+                            }
+                        }
                         $t_set = array_flip($t_scopes);
                         $tok_likes = [];
-                        if (isset($t_set['title'])) {
-                            $tok_likes[] = "sc.title LIKE ?";
-                            $tok_likes[] = "sc.title_jp LIKE ?";
-                            $params[] = $needle_like; $params[] = $needle_like;
-                        }
-                        if (isset($t_set['author'])) {
-                            $tok_likes[] = "sc.artist LIKE ?";
-                            $tok_likes[] = "sc.tags LIKE ?";
-                            $tok_likes[] = "sc.tags_cn LIKE ?";
-                            $params[] = $needle_like; $params[] = $needle_like; $params[] = $needle_like;
-                        }
-                        if (isset($t_set['tags']) || isset($t_set['tags_cn'])) {
-                            if (isset($t_set['tags']))    { $tok_likes[] = "sc.tags LIKE ?";    $params[] = $needle_like; }
-                            if (isset($t_set['tags_cn'])) { $tok_likes[] = "sc.tags_cn LIKE ?"; $params[] = $needle_like; }
+                        foreach ($variants as $v) {
+                            $needle_like = '%' . $escapeLike($v) . '%';
+                            $is_noise = (stripos($json_schema_noise, $v) !== false);
+                            if (isset($t_set['title'])) {
+                                $tok_likes[] = "sc.title LIKE ? ESCAPE '\\'";
+                                $tok_likes[] = "sc.title_jp LIKE ? ESCAPE '\\'";
+                                $params[] = $needle_like;
+                                $params[] = $needle_like;
+                            }
+                            if (isset($t_set['author'])) {
+                                $tok_likes[] = "sc.artist LIKE ? ESCAPE '\\'";
+                                $tok_likes[] = "sc.group_name LIKE ? ESCAPE '\\'";
+                                $params[] = $needle_like;
+                                $params[] = $needle_like;
+                                if (!isset($t_set['tags']) && !isset($t_set['tags_cn'])) {
+                                    // 单独 author scope：除 artist/group_name 列外，也在 tags_cn 的 artist/group 条目中匹配（覆盖合本第 2+ 画师与作者中日文译名）
+                                    $tok_likes[] = "(sc.tags_cn LIKE ? ESCAPE '\\' AND EXISTS (SELECT 1 FROM json_each(sc.tags_cn) j WHERE json_extract(j.value, '$.type') IN ('artist','group') AND (json_extract(j.value, '$.name') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.name_cn') LIKE ? ESCAPE '\\')))";
+                                    $params[] = $needle_like;
+                                    $params[] = $needle_like;
+                                    $params[] = $needle_like;
+                                }
+                            }
+                            if (isset($t_set['tags'])) {
+                                // sc.tags_cn 100% 包含 sc.tags 的全部英文 name 与中文 name_cn，单扫 tags_cn 省去重复扫 tags 大列
+                                if ($is_noise) {
+                                    $tok_likes[] = "(sc.tags_cn LIKE ? ESCAPE '\\' AND EXISTS (SELECT 1 FROM json_each(sc.tags_cn) j WHERE json_extract(j.value, '$.name') LIKE ? ESCAPE '\\' OR json_extract(j.value, '$.name_cn') LIKE ? ESCAPE '\\'))";
+                                    $params[] = $needle_like;
+                                    $params[] = $needle_like;
+                                    $params[] = $needle_like;
+                                } else {
+                                    $tok_likes[] = "sc.tags_cn LIKE ? ESCAPE '\\'";
+                                    $params[] = $needle_like;
+                                }
+                            } elseif (isset($t_set['tags_cn'])) {
+                                // 仅中文标签 scope
+                                if (_has_ascii($v) || $is_noise) {
+                                    $tok_likes[] = "(sc.tags_cn LIKE ? ESCAPE '\\' AND EXISTS (SELECT 1 FROM json_each(sc.tags_cn) j WHERE json_extract(j.value, '$.name_cn') LIKE ? ESCAPE '\\'))";
+                                    $params[] = $needle_like;
+                                    $params[] = $needle_like;
+                                } else {
+                                    $tok_likes[] = "sc.tags_cn LIKE ? ESCAPE '\\'";
+                                    $params[] = $needle_like;
+                                }
+                            }
                         }
                         if (!empty($tok_likes)) {
                             $like_token_groups[] = '(' . implode(' OR ', $tok_likes) . ')';
                         }
                     }
                     if (!empty($like_token_groups)) {
-                        // 多 token AND 关系：每个 token 至少有一列 LIKE 命中
                         $where .= ' AND (' . implode(' AND ', $like_token_groups) . ')';
                     }
                 }
 
-                // ——————— 阶段 2：PHP 层逐批精确过滤；完整扫描粗筛候选以返回稳定的精确总数 ———————
-                if ($has_keyword_cond && !empty($php_token_matchers)) {
-                    $cand_base_query =
-                        "SELECT sc.source_id, sc.title, sc.title_jp, sc.category, sc.language, sc.group_name,
-                                sc.tags, sc.tags_cn, sc.total_pages, sc.artist, sc.uploaded_at,
-                                sc.crawled_at, sc.thumb_path, sc.searched_at,
-                                CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local
-                         FROM search_cache sc
-                         $where
-                         ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC";
-                    $bl_content_preg = $bl_content_regexp !== '' ? '/' . str_replace('/', '\\/', $bl_content_regexp) . '/ui' : '';
-                    $bl_artist_preg  = $bl_artist_regexp  !== '' ? '/' . str_replace('/', '\\/', $bl_artist_regexp)  . '/ui' : '';
-                    $bl_any_preg     = $bl_any_regexp     !== '' ? '/' . str_replace('/', '\\/', $bl_any_regexp)     . '/ui' : '';
-                    // Scan all coarse candidates for an exact total; retain only the requested page in memory.
-                    $probe_limit = max($per_page * 4, 200);
-                    $probe_offset = 0;
-                    $total = 0;
-                    $rows = [];
-                    while (true) {
-                        $q = $cand_base_query . " LIMIT $probe_limit OFFSET $probe_offset";
-                        $stmt = $pdo->prepare($q);
-                        $stmt->execute($params);
-                        $batch = $stmt->fetchAll();
-                        if (empty($batch)) break;
-                        $probe_offset += count($batch);
-                        foreach ($batch as $r) {
-                            $tags    = (string)($r['tags']    ?? '');
-                            $tags_cn = (string)($r['tags_cn'] ?? '');
-                            $art     = (string)($r['artist']  ?? '');
-                            $hits_bl = false;
-                            if (!$hits_bl && $bl_artist_preg  !== '' && @preg_match($bl_artist_preg, $art) === 1) $hits_bl = true;
-                            if (!$hits_bl && $bl_content_preg !== '' && (@preg_match($bl_content_preg, $tags) === 1 || @preg_match($bl_content_preg, $tags_cn) === 1)) $hits_bl = true;
-                            if (!$hits_bl && $bl_any_preg     !== '' && (@preg_match($bl_any_preg, $tags) === 1 || @preg_match($bl_any_preg, $tags_cn) === 1 || @preg_match($bl_any_preg, $art) === 1)) $hits_bl = true;
-                            if ($hits_bl) continue;
-                            $field_values = [
-                                't'  => (string)($r['title'] ?? ''),
-                                'tj' => (string)($r['title_jp'] ?? ''),
-                                'a'  => $art,
-                                'ta' => $tags,
-                                'tc' => $tags_cn,
-                            ];
-                            $matches_all = true;
-                            foreach ($php_token_matchers as $token_checks) {
-                                $token_hit = false;
-                                foreach ($token_checks as $check) {
-                                    $field_pattern = '/' . str_replace('/', '\\/', $check[1]) . '/ui';
-                                    if (@preg_match($field_pattern, $field_values[$check[0]] ?? '') === 1) {
-                                        $token_hit = true;
-                                        break;
-                                    }
-                                }
-                                if (!$token_hit) {
-                                    $matches_all = false;
-                                    break;
-                                }
-                            }
-                            if ($matches_all) {
-                                if ($total >= $offset && count($rows) < $per_page) {
-                                    $rows[] = $r;
-                                }
-                                $total++;
-                            }
-                        }
+                if ($has_keyword_cond) {
+                    // 有关键词：单遍扫描（内层只缓存 8 字节 rowid 与 COUNT(*) OVER()，外层按主键 rowid 直取当前页 30 行的完整列与 is_local）
+                    $data_query = "SELECT sc.*, sub._total_count,
+                                          CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local
+                                   FROM (
+                                       SELECT sc.rowid AS _rid, COUNT(*) OVER() AS _total_count
+                                       FROM search_cache sc
+                                       $where
+                                       ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC
+                                       LIMIT $per_page OFFSET $offset
+                                   ) sub
+                                   JOIN search_cache sc ON sc.rowid = sub._rid";
+                    $stmt = $pdo->prepare($data_query);
+                    $stmt->execute($params);
+                    $rows = $stmt->fetchAll();
+                    if (!empty($rows)) {
+                        $total = (int)$rows[0]['_total_count'];
+                    } elseif ($offset === 0) {
+                        $total = 0;
+                    } else {
+                        // 仅当翻到越界页（offset > 0 且当前页无数据）时才回退单独查一次 COUNT(*)
+                        $count_stmt = $pdo->prepare("SELECT COUNT(*) FROM search_cache sc $where");
+                        $count_stmt->execute($params);
+                        $total = (int)$count_stmt->fetchColumn();
                     }
                 } else {
-                    // 无 keyword（只按 source/category/language 翻页）：只在有黑名单条目时在 PHP 侧拉全页再切，否则保持原 LIMIT/OFFSET 高速路径
+                    // 无关键词：走复合索引有序扫描
                     $count_query = "SELECT COUNT(*) FROM search_cache sc $where";
                     $count_stmt = $pdo->prepare($count_query);
                     $count_stmt->execute($params);
-                    $total_raw = (int)$count_stmt->fetchColumn();
-                        $total = $total_raw;
-                        $data_query = "SELECT sc.*, CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local FROM search_cache sc $where ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC LIMIT $per_page OFFSET $offset";
-                        $stmt = $pdo->prepare($data_query);
-                        $stmt->execute($params);
-                        $rows = $stmt->fetchAll();
+                    $total = (int)$count_stmt->fetchColumn();
+                    $data_query = "SELECT sc.*, CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local FROM search_cache sc $where ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC LIMIT $per_page OFFSET $offset";
+                    $stmt = $pdo->prepare($data_query);
+                    $stmt->execute($params);
+                    $rows = $stmt->fetchAll();
                 }
                 $results = [];
                 $seen_keys = [];
-                // ——— seen_keys 兜底判重 + 缺失补足机制（保证返回永远满 per_page，避免判重丢弃后缺行）
+                // ——— seen_keys 兜底判重 + 缺失补足机制（仅当本批实际因重复丢弃了行且数据库后面还有剩余行时才补拉）
                 $need_more = true;
                 $extra_probe_pages = 0;
-                $extra_rows_from_sql = null;   // 补拉模式下：SQL 已拉到的 extra_rows（供后续循环用）
-                $extra_rows_cursor = 0;        // 遍历 extra_rows_from_sql 的游标
+                $extra_rows_from_sql = null;
+                $extra_rows_cursor = 0;
                 $rows_original = $rows;
                 while ($need_more && $extra_probe_pages < 10) {
                     if ($extra_probe_pages === 0) {
                         $iterate_rows = $rows_original;
                     } else {
-                        // 第 2+ 轮补足：我们用 SQL 再 OFFSET 往后拉 per_page*2 行，从原始 LIMIT 结束的位置继续
                         if ($extra_rows_from_sql === null) {
-                            // 只有无 keyword + 无黑名单的高速路径才会触发补足（因为路径 A/B 本身是 PHP 数组切片，不会因 SQL JOIN 重复导致缺行）
                             $extra_offset = ($offset + $per_page) + ($extra_probe_pages - 1) * ($per_page * 2);
+                            if ($extra_offset >= $total) break;
                             $extra_limit = $per_page * 2;
                             $_extra_sql = "SELECT sc.*, CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local FROM search_cache sc $where ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC LIMIT $extra_limit OFFSET $extra_offset";
                             $_stmt_e = $pdo->prepare($_extra_sql);
@@ -2397,7 +2309,8 @@ try {
                         if (count($results) >= $per_page) { $need_more = false; break; }
                     }
                     if (count($results) >= $per_page) break;
-                    if ($has_keyword_cond && !empty($php_token_matchers)) break;
+                    // 若首批 SQL 返回行数本就少于 per_page 或已达 total 末尾，说明数据库后面已无更多匹配行，无需补拉
+                    if ($extra_probe_pages === 0 && (count($rows_original) < $per_page || ($offset + count($rows_original) >= $total))) break;
                     // 当前批次没攒够一页 → 进入下一轮补拉
                     $extra_probe_pages++;
                     if ($extra_probe_pages > 0) {
