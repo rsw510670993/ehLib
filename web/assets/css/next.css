@@ -1385,6 +1385,14 @@ body.modal-open { overflow: hidden; }
 #cache_grid .gallery-card > .card-info-body a,
 #cache_grid .gallery-card > .card-info-body button { pointer-events: auto; }
 
+/* 缓存卡标题：盖板展开时（桌面 hover / 触屏点页数钉住的 data-open / 键盘 focus-within）
+   单独放行 pointer-events，用于点标题打开详情弹窗。收起态仍穿透给封面多选。 */
+#cache_grid .gallery-card:hover > .card-info-body .title-double-clamp,
+#cache_grid .gallery-card:focus-within > .card-info-body .title-double-clamp,
+#cache_grid .gallery-card[data-open="true"] > .card-info-body .title-double-clamp {
+  pointer-events: auto; cursor: pointer;
+}
+
 /* 选中态 */
 #cache_grid .gallery-card.is-selected {
   border-color: var(--accent);
@@ -1416,7 +1424,8 @@ body.modal-open { overflow: hidden; }
 }
 
 /* 缓存页沿用图库的页数标记：放在封面里，纯标记不可点（不压信息区按钮行） */
-#cache_grid .gallery-card .cache-page-count { cursor: default; }
+#cache_grid .gallery-card .cache-page-count { cursor: pointer; }
+#cache_grid .gallery-card .cache-page-count:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #cache_grid .gallery-card .cache-page-count:active { transform: none; }
 @media (max-width: 639px) {
   #cache_grid .gallery-card .cache-page-count {

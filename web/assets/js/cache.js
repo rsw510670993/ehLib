@@ -491,7 +491,7 @@ function renderCacheGrid() {
                 thumbHtml +
                 '<div class="delete-overlay"><button class="btn btn-sm btn-dark py-0 px-1" style="font-size:.7rem;line-height:1.4" onclick="event.stopPropagation();cacheDeleteItem(\'' + escapedSid + '\')" title="删除缓存"><i class="fas fa-trash-alt"></i></button></div>' +
                 // 沿用图库 F4 的页数标记：封面右下大字实底胶囊（纯标记，不可点）
-                '<span class="gallery-page-count cache-page-count" aria-label="共 ' + (g.total_pages || 0) + ' 页">' + (g.total_pages || 0) + '<small>页</small></span>' +
+                '<span class="gallery-page-count cache-page-count" role="button" tabindex="0" aria-expanded="false" aria-label="展开明细（共 ' + (g.total_pages || 0) + ' 页）" title="展开明细" onclick="toggleCacheCardOpen(event,this)" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();toggleCacheCardOpen(event,this);}">' + (g.total_pages || 0) + '<small>页</small></span>' +
                 '</div>' +
                 '<div class="card-body px-2 py-1 card-info-body">' +
                 // 第 1~3 行：中文标题 + 日语标题，合占严格 3 行（主最多 2 行 / 副 1 行；无副时主占满 3 行）
@@ -819,6 +819,32 @@ function toggleCacheSelect(sid) {
 }
 
 // 点封面切换选中；点到盖板里的按钮/链接时放行（记忆教训：别用 stopPropagation 砍掉整卡入口）
+// 缓存卡：点页数胶囊切换盖板（data-open）。触屏没有 hover，靠这个入口展开明细再点标题看详情；
+// 桌面点一下会把盖板钉住（鼠标移开不收起），再点收起。打开一张时互斥关闭其他卡。
+function toggleCacheCardOpen(ev, el) {
+    if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+    }
+    var card = el && el.closest ? el.closest('.gallery-card') : null;
+    if (!card) return;
+    var willOpen = card.getAttribute('data-open') !== 'true';
+    var cards = document.querySelectorAll('#cache_grid .gallery-card[data-open="true"]');
+    for (var i = 0; i < cards.length; i++) {
+        if (cards[i] === card) continue;
+        cards[i].removeAttribute('data-open');
+        var prevBtn = cards[i].querySelector('.cache-page-count');
+        if (prevBtn) prevBtn.setAttribute('aria-expanded', 'false');
+    }
+    if (willOpen) {
+        card.setAttribute('data-open', 'true');
+        el.setAttribute('aria-expanded', 'true');
+    } else {
+        card.removeAttribute('data-open');
+        el.setAttribute('aria-expanded', 'false');
+    }
+}
+
 function cacheCardClick(ev, sid) {
     if (ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,label')) return;
     toggleCacheSelect(sid);
