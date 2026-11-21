@@ -177,7 +177,11 @@ function _buildLanguageTags(container, langs, stateSet, onToggle) {
             btn.className = 'cat-tag' + (stateSet.has(l) ? ' active' : '');
             btn.dataset.lang = l;
             btn.style.setProperty('--cat-color', '#6b7280');
-            btn.textContent = (typeof compactGalleryLanguage === 'function') ? compactGalleryLanguage(l) : l;
+            // 折叠区里本来就是「其他」类语种（english/korean/thai…），compactGalleryLanguage
+            // 对它们统一返回「其他」，直接用会把 8 个按钮全渲染成「其他」——译名非「其他」时才采用，否则回退原文
+            var _langCn = (typeof compactGalleryLanguage === 'function') ? compactGalleryLanguage(l) : '';
+            btn.textContent = (_langCn && _langCn !== '其他') ? _langCn : l;
+            btn.title = l;
             btn.title = l;
             btn.onclick = function() { onToggle(this); };
             content.appendChild(btn);
