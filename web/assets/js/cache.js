@@ -123,20 +123,14 @@ async function _fetchSiteLanguages() {
     }
 }
 
-function toggleLanguageCollapse(btn) {
-    var content = btn.parentElement.querySelector('.language-collapse-content');
-    var collapsed = content.classList.toggle('collapsed');
-    btn.textContent = btn.dataset.label + (collapsed ? ' ▸' : ' ▾');
-}
-
-// 渲染一组语言标签：常用语种在折叠栏外，其余进折叠栏；点亮状态以 stateSet 为准
+// 渲染语言标签：只出常用语种（日/中/无字/去字）。其他语种（english/korean/thai…）
+// 用户明确不要——本来就不在下载范围，折叠区去掉；同时清理历史选中项，避免不可见的过滤残留。
 function _buildLanguageTags(container, langs, stateSet, onToggle) {
-    var work = (langs || []).slice();
-    LANG_PRIORITY.forEach(function(p) {
-        var idx = work.indexOf(p);
-        if (idx !== -1) work.splice(idx, 1);
-    });
-    work.sort();
+    if (stateSet && typeof stateSet.delete === 'function') {
+        Array.from(stateSet).forEach(function(l) {
+            if (LANG_PRIORITY.indexOf(l) === -1) stateSet.delete(l);
+        });
+    }
     container.innerHTML = '';
 
     var allBtn = document.createElement('button');
@@ -158,37 +152,6 @@ function _buildLanguageTags(container, langs, stateSet, onToggle) {
         btn.onclick = function() { onToggle(this); };
         container.appendChild(btn);
     });
-
-    if (work.length > 0) {
-        var wrapper = document.createElement('div');
-        wrapper.className = 'language-collapse-wrapper';
-
-        var toggleBtn = document.createElement('button');
-        toggleBtn.className = 'cat-tag language-collapse-toggle';
-        toggleBtn.dataset.label = '其他语言 (' + work.length + ')';
-        toggleBtn.textContent = toggleBtn.dataset.label + ' ▸';
-        toggleBtn.onclick = function() { toggleLanguageCollapse(this); };
-        wrapper.appendChild(toggleBtn);
-
-        var content = document.createElement('div');
-        content.className = 'language-collapse-content collapsed';
-        work.forEach(function(l) {
-            var btn = document.createElement('button');
-            btn.className = 'cat-tag' + (stateSet.has(l) ? ' active' : '');
-            btn.dataset.lang = l;
-            btn.style.setProperty('--cat-color', '#6b7280');
-            // 折叠区里本来就是「其他」类语种（english/korean/thai…），compactGalleryLanguage
-            // 对它们统一返回「其他」，直接用会把 8 个按钮全渲染成「其他」——译名非「其他」时才采用，否则回退原文
-            var _langCn = (typeof compactGalleryLanguage === 'function') ? compactGalleryLanguage(l) : '';
-            btn.textContent = (_langCn && _langCn !== '其他') ? _langCn : l;
-            btn.title = l;
-            btn.title = l;
-            btn.onclick = function() { onToggle(this); };
-            content.appendChild(btn);
-        });
-        wrapper.appendChild(content);
-        container.appendChild(wrapper);
-    }
     _syncLanguageAllState(container);
 }
 
