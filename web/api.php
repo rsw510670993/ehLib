@@ -2115,6 +2115,14 @@ try {
                 }
                 if ($source !== '') { $where .= ' AND sc.source=?'; $params[] = $source; }
 
+                // ————— 目标语种白名单（2026-11-22 用户定：方针 2「默认排除」）—————
+                // english / spanish / korean / thai 等其他语种不在下载范围内：数据保留在库里，
+                // 但不进列表（77 条，约占 0.4%）；语言为空的记录照常保留。
+                $target_langs = ['japanese', 'chinese', 'speechless', 'text cleaned'];
+                $where .= ' AND (sc.language IS NULL OR sc.language = \'\' OR sc.language IN ('
+                    . implode(',', array_fill(0, count($target_langs), '?')) . '))';
+                foreach ($target_langs as $tl) { $params[] = $tl; }
+
                 if ($category) { $where .= ' AND sc.category=?'; $params[] = $category; }
                 if (!empty($categories)) {
                     $where .= ' AND sc.category IN (' . implode(',', array_fill(0, count($categories), '?')) . ')';
