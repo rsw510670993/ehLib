@@ -14,7 +14,8 @@ else
     echo "WARNING: cannot append to $LOG_FILE; continuing with DSM/console output" >&2
 fi
 
-export TZ=Asia/Tokyo
+# 2026-11-28：删除 export TZ=Asia/Tokyo。它让日志与 DB 时间戳比 NAS 系统时间快 1 小时，
+# 拿 crawl_jobs.finished_at 对文件 mtime 永远差 60 分钟。现在统一用 NAS 本地时区（CST）。
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] update-artists started"
 
 if [ ! -f "$ROOT/venv/bin/activate" ]; then

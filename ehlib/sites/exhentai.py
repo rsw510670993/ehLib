@@ -129,14 +129,14 @@ class ExhentaiSite(SiteBase):
             gallery.request_stats["gallery_page_requests"] += self._gallery_page_count(total_pages) - 1
         return gallery
 
-    async def fetch_metadata_and_thumb(self, source_id: str, thumbs_dir: str, cover_url: str = "") -> tuple[str, str, str, str, str, str, str, str, str]:
+    async def fetch_metadata_and_thumb(self, source_id: str, thumbs_dir: str, cover_url: str = "", download_thumb: bool = True) -> tuple[str, str, str, str, str, str, str, str, str, str]:
         gid, token = self._parse_gid_token(source_id)
         url = f"{EXHENTAI_BASE}/g/{gid}/{token}/"
         response = await self._session.fetch(self.name, url)
         if self._session.is_cloudflare_blocked(response):
             raise RuntimeError("Cloudflare blocked")
         if response.status_code == 404:
-            return ("", "", "", "", "", "", "", "", "")
+            return ("",) * 10
         response.raise_for_status()
         gallery = self._parse_html(response.text, source_id)
         artist = gallery.artist or ""
@@ -155,7 +155,15 @@ class ExhentaiSite(SiteBase):
         thumb_path = ""
         if gallery.cover_url:
             cover_url = gallery.cover_url
-        if cover_url:
+        if download_thumb:
+            thumb_path = await self.fetch_thumb_only(source_id, thumbs_dir, cover_url)
+        return artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json
+
+    async def fetch_thumb_only(self, source_id: str, thumbs_dir: str, cover_url: str) -> str:
+        """只下载封面并保存为缩略图，返回库内路径；任何失败返回空串且不抛异常。"""
+        if not cover_url:
+            return ""
+        try:
             safe = source_id.replace("/", "_").replace("\\", "_")
             ext = cover_url.rsplit(".", 1)[-1].split("?")[0] if "." in cover_url else "jpg"
             dest = Path(thumbs_dir) / f"{safe}.{ext}"
@@ -163,8 +171,10 @@ class ExhentaiSite(SiteBase):
             resp = await client.get(cover_url)
             resp.raise_for_status()
             saved_path = await to_thread(self._image_compressor.save_page_bytes, resp.content, dest)
-            thumb_path = thumb_db_path(saved_path)
-        return artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json
+            return thumb_db_path(saved_path)
+        except Exception as e:
+            print(f"    Thumb download failed for {source_id}: {e}")
+            return ""
 
     async def verify_gallery(self, source_id: str, thumbs_dir: str, old_cover_url: str = "", old_thumb_path: str = "") -> dict:
         """校对单个画廊：获取最新数据并下载封面，返回新旧数据对比"""
@@ -716,9 +726,12 @@ class ExhentaiSite(SiteBase):
                                 language_candidates.append(tag_name)
                         break
 
-        # prefer specific language over "translated"
+        # prefer 真实语言 over「处理方式」类标记。
+        # translated = 被翻译；rewrite = 改写/重制版 —— 两者都不是语言，
+        # 混进 language 会让 lang_filter 拿错值（实例：lang=rewrite，实际是 thai）
         if language_candidates:
-            specific = [l for l in language_candidates if l.lower() != "translated"]
+            _NON_LANG = ("translated", "rewrite")
+            specific = [l for l in language_candidates if l.lower() not in _NON_LANG]
             language = (specific[0] if specific else language_candidates[0]).lower()
 
         category_elem = soup.select_one("#gdc")
@@ -915,9 +928,13 @@ class ExhentaiSite(SiteBase):
                 mm = re.search(r"favcat=(\d+)", onclick)
                 if not mm or int(mm.group(1)) != int(favcat or 0):
                     continue
-                digits = re.sub(r"[^0-9]", "", fp.get_text(strip=True))
-                if digits:
-                    total = int(digits)
+                # div.fp 的文本形如「177Favorites 7」—— 后面的数字是槽位号，不是数量。
+                # 旧实现 re.sub 去掉所有非数字 → 拼成 "1777"（10 倍），进度条与计划页数全错。
+                # 只取开头那段连续数字。
+                text = fp.get_text(strip=True)
+                mt = re.match(r"\s*(\d+)", text)
+                if mt:
+                    total = int(mt.group(1))
                 break
         except Exception:
             total = -1

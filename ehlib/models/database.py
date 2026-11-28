@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS crawl_jobs (
     created_at TEXT NOT NULL DEFAULT '',
     started_at TEXT DEFAULT '',
     finished_at TEXT DEFAULT '',
-    refresh_target_id INTEGER DEFAULT NULL
+    refresh_target_id INTEGER DEFAULT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -192,6 +193,12 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_search_cache_category ON search_cache(category)",
     "CREATE INDEX IF NOT EXISTS idx_search_cache_searched ON search_cache(searched_at)",
     "CREATE INDEX IF NOT EXISTS idx_search_cache_uploaded ON search_cache(uploaded_at)",
+    # 缓存列表的排序索引，顺序必须与 api.php 的 ORDER BY 一致：
+    #   ORDER BY uploaded_at DESC, crawled_at DESC, source DESC, source_id DESC
+    # source 放首列是关键：查询恒带 source=? 等值条件，SQLite 才会选它并省掉 TEMP B-TREE。
+    # 实测（18776 行）：source 首列 offset9000 从 53.5ms → 29.8ms；uploaded_at 首列则完全不会被选中。
+    # 配套要求：WHERE 里的语种条件必须是单列 IN（COALESCE(...) IN），写成 OR 链会退回 MULTI-INDEX OR。
+    "CREATE INDEX IF NOT EXISTS idx_sc_order ON search_cache(source, uploaded_at DESC, crawled_at DESC, source_id DESC)",
 ]
 
 
@@ -290,6 +297,11 @@ class Database:
                 pass
             try:
                 await db.execute("ALTER TABLE crawl_jobs ADD COLUMN refresh_target_id INTEGER DEFAULT NULL")
+            except Exception:
+                pass
+            # 2026-11-28：崩溃恢复计数。没有它，一个必然失败的 job 会被 recover 无限复活并永久占住队列头。
+            try:
+                await db.execute("ALTER TABLE crawl_jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
             except Exception:
                 pass
             try:
@@ -1139,14 +1151,25 @@ class Database:
         async with aiosqlite.connect(self._db_path) as db:
             if uploaded_at:
                 await db.execute(
-                    "UPDATE search_cache SET artist=?, thumb_path=?, uploaded_at=?, category=?, thumbnail=?, language=?, title_jp=?, group_name=?, tags=?, tags_cn=?, crawled_at=? WHERE source=? AND source_id=?",
+                    "UPDATE search_cache SET artist=COALESCE(NULLIF(?,''),artist), thumb_path=COALESCE(NULLIF(?,''),thumb_path), uploaded_at=COALESCE(NULLIF(?,''),uploaded_at), category=COALESCE(NULLIF(?,''),category), thumbnail=COALESCE(NULLIF(?,''),thumbnail), language=COALESCE(NULLIF(?,''),language), title_jp=COALESCE(NULLIF(?,''),title_jp), group_name=COALESCE(NULLIF(?,''),group_name), tags=COALESCE(NULLIF(?,''),tags), tags_cn=COALESCE(NULLIF(?,''),tags_cn), crawled_at=? WHERE source=? AND source_id=?",
                     (artist, thumb_path, uploaded_at, category, thumbnail, language, title_jp, group_name, tags, tags_cn, datetime.now().isoformat(), source, source_id),
                 )
             else:
                 await db.execute(
-                    "UPDATE search_cache SET artist=?, thumb_path=?, category=?, thumbnail=?, language=?, title_jp=?, group_name=?, tags=?, tags_cn=?, crawled_at=? WHERE source=? AND source_id=?",
+                    "UPDATE search_cache SET artist=COALESCE(NULLIF(?,''),artist), thumb_path=COALESCE(NULLIF(?,''),thumb_path), category=COALESCE(NULLIF(?,''),category), thumbnail=COALESCE(NULLIF(?,''),thumbnail), language=COALESCE(NULLIF(?,''),language), title_jp=COALESCE(NULLIF(?,''),title_jp), group_name=COALESCE(NULLIF(?,''),group_name), tags=COALESCE(NULLIF(?,''),tags), tags_cn=COALESCE(NULLIF(?,''),tags_cn), crawled_at=? WHERE source=? AND source_id=?",
                     (artist, thumb_path, category, thumbnail, language, title_jp, group_name, tags, tags_cn, datetime.now().isoformat(), source, source_id),
                 )
+            await db.commit()
+
+    async def update_search_cache_thumb_path(self, source: str, source_id: str, thumb_path: str) -> None:
+        """封面单独下载成功后的轻量回写；空串直接跳过，不清空已有值。"""
+        if not thumb_path:
+            return
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                "UPDATE search_cache SET thumb_path=? WHERE source=? AND source_id=?",
+                (thumb_path, source, source_id),
+            )
             await db.commit()
 
     async def get_cached_artists(self, source: str = "exhentai") -> list[str]:
@@ -1186,14 +1209,14 @@ class Database:
         async with aiosqlite.connect(self._db_path) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("BEGIN IMMEDIATE")
-            active_batch = await db.execute(
-                "SELECT 1 FROM crawl_jobs WHERE refresh_target_id IS NOT NULL "
-                "AND status IN ('pending','running','cancel_requested') LIMIT 1"
+            # 2026-11-28：删除全局守卫。原来只要有一个 refresh job 处于 pending/running/cancel_requested，
+            # 整批 enqueue 直接 return 0 —— 上周遗留一个 running 僵尸就能让这周静默归零，
+            # 而日志打印 "Queued 0 ..." 看起来完全正常。per-target 守卫在下面的循环里已经够了。
+            # 排序改为「最久没处理过的优先」：即使某轮跑不完，下轮也会从最旧的开始，天然公平。
+            cursor = await db.execute(
+                "SELECT * FROM refresh_targets WHERE enabled=1 "
+                "ORDER BY COALESCE(NULLIF(completed_at,''), '1970-01-01') ASC, id"
             )
-            if await active_batch.fetchone():
-                await db.rollback()
-                return 0
-            cursor = await db.execute("SELECT * FROM refresh_targets WHERE enabled=1 ORDER BY id")
             for row in await cursor.fetchall():
                 active = await db.execute(
                     "SELECT 1 FROM crawl_jobs WHERE refresh_target_id=? AND status IN ('pending','running','cancel_requested') LIMIT 1",
@@ -1202,18 +1225,36 @@ class Database:
                 if await active.fetchone():
                     continue
                 category_values = [str(category_map[name.strip()]) for name in (row["categories"] or "").split(",") if name.strip() in category_map]
+                now_iso = datetime.now().isoformat()
                 await db.execute(
                     """INSERT INTO crawl_jobs
                        (source,query,categories,languages,force_crawl,status,created_at,refresh_target_id)
                        VALUES ('exhentai',?,?,?,?, 'pending', ?, ?)""",
-                    (row["query"], ",".join(category_values), row["languages"], row["force_crawl"], datetime.now().isoformat(), row["id"]),
+                    (row["query"], ",".join(category_values), row["languages"], row["force_crawl"], now_iso, row["id"]),
+                )
+                # 回写入队时间：completed_at 此前从不更新（210 个 target 里只有 18 个有值、12 个是硬编码），
+                # 导致「这个对象上次是什么时候处理过的」无从判断。按用户意见填当前时间即可，后续可用于节流。
+                await db.execute(
+                    "UPDATE refresh_targets SET completed_at=? WHERE id=?",
+                    (now_iso, row["id"]),
                 )
                 queued += 1
             await db.commit()
         return queued
     async def recover_interrupted_crawl_jobs(self) -> None:
+        # 2026-11-28：加 attempt 上限。单次崩溃可恢复（NAS 重启、进程被杀），
+        # 但反复崩溃的 job 若无限复活，会永久占住队列头并拖住整批刷新。
         async with aiosqlite.connect(self._db_path) as db:
-            await db.execute("UPDATE crawl_jobs SET status='pending', started_at='' WHERE status='running'")
+            await db.execute(
+                "UPDATE crawl_jobs SET attempt=COALESCE(attempt,0)+1, status='failed', "
+                "finished_at=?, error='recovered 3x, marked failed' "
+                "WHERE status='running' AND COALESCE(attempt,0)+1 >= 3",
+                (datetime.now().isoformat(),),
+            )
+            await db.execute(
+                "UPDATE crawl_jobs SET attempt=COALESCE(attempt,0)+1, status='pending', started_at='' "
+                "WHERE status='running'"
+            )
             await db.execute(
                 "UPDATE crawl_jobs SET status='cancelled', finished_at=? WHERE status='cancel_requested'",
                 (datetime.now().isoformat(),),
@@ -1244,9 +1285,12 @@ class Database:
             return str(row[0]) if row else ""
 
     async def finish_crawl_job(self, job_id: int, status: str, error: str = "") -> None:
+        # 只允许 running/cancel_requested 迁移到终态：迟到的 finish（进程被 recover 后旧 owner 才回来、
+        # 或两个进程先后处理同一 job）不能覆盖已经写好的状态与 error
         async with aiosqlite.connect(self._db_path) as db:
             await db.execute(
-                "UPDATE crawl_jobs SET status=?, error=?, finished_at=? WHERE id=?",
+                "UPDATE crawl_jobs SET status=?, error=?, finished_at=? "
+                "WHERE id=? AND status IN ('running','cancel_requested')",
                 (status, error, datetime.now().isoformat(), job_id),
             )
             await db.commit()

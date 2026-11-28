@@ -258,36 +258,81 @@ async def cmd_crawl(args: argparse.Namespace, config: Config, db: Database) -> N
             if queue_job_id:
                 await db.set_search_cache_origin(args.source, [it.get("source_id", "") for it in items if it.get("source_id")], queue_job_id)
 
+            # 增量停止点判定（2026-11-28 上移）：判据只需要 uploaded_at，不依赖元数据抓取。
+            # 原实现跑在整页元数据抓完之后，命中停止点仍会白抓近 40 条 × 2 次限速请求
+            # （单 target 实测 196 秒里 HTTP 只占 0.6 秒）。
+            async def _update_stop_reason(sid: str, item: dict):
+                cached_state = cached_states.get(sid)
+                if cached_state is not None:
+                    cached_uploaded_at, _origin_job_id = cached_state
+                    if _cached_item_is_updated(cached_uploaded_at, item):
+                        print(f"  Cached gallery updated on site, not a stop point: {sid} (cached={cached_uploaded_at}, site={item.get('uploaded_at', '')})")
+                        return None
+                    return f"existing cache entry {sid}"
+                try:
+                    existing = await db.get_gallery(args.source, sid)
+                except Exception as e:
+                    print(f"  Check download status failed for {sid}: {e}")
+                    return None
+                if existing and existing.is_complete:
+                    if _is_updated_on_site(existing, item):
+                        print(f"  Gallery updated on site, not a stop point: {sid} (local={existing.uploaded_at}, site={item.get('uploaded_at', '')})")
+                        return None
+                    return f"already-downloaded gallery {sid}"
+                return None
+
+            def _apply_stop(_sid: str):
+                print(f"  Existing cache entry found: {_sid}, stopping further pages")
+                progress_file.write_text(json.dumps({
+                    "page": page,
+                    "next_cursor": next_cursor,
+                    "saved_ids": list(reserved_ids),
+                    "metadata_ids": list(metadata_done),
+                    "query": args.query,
+                }))
+                write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
+                remove_progress("crawl", CRAWL_TASK_ID)
+
             # 获取元数据和封面
             eligible_ids = set()
+            metadata_failed: list[str] = []
             for idx, item in enumerate(items, 1):
                 if cancel_file.exists():
                     raise KeyboardInterrupt()
                 sid = item.get("source_id", "")
                 if not sid:
                     continue
+                # 先判停再抓元数据：命中即退（页面按上传时间倒序，且 _cached_item_is_updated
+                # 会把「旧作被重新上传」排除在停止点之外）
+                if args.update:
+                    stop_reason = await _update_stop_reason(sid, item)
+                    if stop_reason:
+                        _apply_stop(sid)
+                        return False
                 if sid in metadata_done:
                     eligible_ids.add(sid)
                     continue
                 try:
-                    artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json = await site.fetch_metadata_and_thumb(sid, thumbs_dir, item.get("thumbnail", ""))
+                    # 只解析元数据，封面留到元数据落库之后再单独下载
+                    artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json = await site.fetch_metadata_and_thumb(sid, thumbs_dir, item.get("thumbnail", ""), download_thumb=False)
                     # 语种后置过滤：Language 属性不在选中集合内则从缓存剔除
                     # （保留在 reserved_ids 中，避免断点续传时重新入库）
                     if lang_filter and language and language not in lang_filter:
                         await db.delete_search_cache(args.source, sid)
-                        if thumb_path:
-                            try:
-                                Path(thumb_path).unlink(missing_ok=True)
-                            except Exception:
-                                pass
                         metadata_done.add(sid)
                         print(f"    Filtered out (language={language}): {sid}")
                         continue
-                    await db.update_search_cache_metadata(args.source, sid, artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json)
+                    # 先落元数据；thumb_path 传空串，靠 COALESCE 保护库里已有值
+                    await db.update_search_cache_metadata(args.source, sid, artist, "", uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json)
                     metadata_done.add(sid)
                     eligible_ids.add(sid)
                     print(f"    Metadata {idx}/{len(items)}: {sid} artist={artist} uploaded={uploaded_at}")
+                    # 封面单独下载，失败不影响已落库的元数据
+                    thumb_path = await site.fetch_thumb_only(sid, thumbs_dir, cover_url)
+                    if thumb_path:
+                        await db.update_search_cache_thumb_path(args.source, sid, thumb_path)
                 except Exception as e:
+                    metadata_failed.append(sid)
                     print(f"    Metadata failed for {sid}: {e}")
                 # save progress after each item
                 progress_file.write_text(json.dumps({
@@ -299,48 +344,10 @@ async def cmd_crawl(args: argparse.Namespace, config: Config, db: Database) -> N
                 }))
                 write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", len(items), idx, "running", f"Page {page}, metadata {idx}/{len(items)}")
 
-            # 更新模式：遇到历史缓存且上传日期一致的作品则停止翻页（但仍更新当前页元数据）
-            if args.update:
-                for item in items:
-                    sid = item.get("source_id", "")
-                    if not sid or sid not in eligible_ids:
-                        continue
-                    cached_state = cached_states.get(sid)
-                    if cached_state is not None:
-                        cached_uploaded_at, _origin_job_id = cached_state
-                        if _cached_item_is_updated(cached_uploaded_at, item):
-                            print(f"  Cached gallery updated on site, not a stop point: {sid} (cached={cached_uploaded_at}, site={item.get('uploaded_at', '')})")
-                            continue
-                        print(f"  Existing cache entry found: {sid}, stopping further pages")
-                        progress_file.write_text(json.dumps({
-                            "page": page,
-                            "next_cursor": next_cursor,
-                            "saved_ids": list(reserved_ids),
-                            "metadata_ids": list(metadata_done),
-                            "query": args.query,
-                        }))
-                        write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
-                        remove_progress("crawl", CRAWL_TASK_ID)
-                        return False
-                    try:
-                        existing = await db.get_gallery(args.source, sid)
-                        if existing and existing.is_complete:
-                            if _is_updated_on_site(existing, item):
-                                print(f"  Gallery updated on site, not a stop point: {sid} (local={existing.uploaded_at}, site={item.get('uploaded_at', '')})")
-                                continue
-                            print(f"  Already-downloaded gallery found: {sid}, stopping further pages")
-                            progress_file.write_text(json.dumps({
-                                "page": page,
-                                "next_cursor": next_cursor,
-                                "saved_ids": list(reserved_ids),
-                                "metadata_ids": list(metadata_done),
-                                "query": args.query,
-                            }))
-                            write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
-                            remove_progress("crawl", CRAWL_TASK_ID)
-                            return False
-                    except Exception as e:
-                        print(f"  Check download status failed for {sid}: {e}")
+            if metadata_failed:
+                print(f"METADATA_FAILED {len(metadata_failed)} items: {', '.join(metadata_failed)}")
+
+            # 增量停止点判定已上移到 item 循环内（2026-11-28），原页尾整块移除，不保留双份逻辑。
 
             # 保存进度文件（全页完成后）
             progress_file.write_text(json.dumps({
