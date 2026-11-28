@@ -109,8 +109,8 @@ function _applyCrawlCategoryTags(cats) {
 // ─── Language tags (shared builder) ───────────────────────
 // 常用语种固定显示在折叠栏外（speechless 在外，english 收进折叠栏）
 var LANG_PRIORITY = ['japanese', 'chinese', 'speechless', 'text cleaned'];
-// 默认不选（与分类一致：全部=不过滤）；需要过滤时再逐个点选
-var LANG_DEFAULTS = [];
+// 默认选中日语（2026-11-23 用户定）：缓存浏览打开即只看日文作品，点「全部」可放开
+var LANG_DEFAULTS = ['japanese'];
 
 async function _fetchSiteLanguages() {
     try {
@@ -248,9 +248,18 @@ async function loadCrawlLanguages() {
 
 // ─── Local cache listing ─────────────────────────────────
 
+var _cacheLoadSeq = 0;
+var _presetsDirty = true;
+
 async function loadCachePage(page) {
     _cachePage = page || 1;
-    checkDownloadProgress();
+    // 请求序号：快速连点翻页/叠加筛选时，旧响应返回后直接丢弃，避免覆盖新结果
+    var seq = ++_cacheLoadSeq;
+    // 托盘已有 2s 轮询（download.js 的 _progressPoller）在跑时，不必每翻一页再拉一次进度；
+    // 轮询没启动时也只在「上次发现有任务在跑」或「还不知道有没有任务」时才补拉
+    if (typeof _progressPoller === 'undefined' || !_progressPoller) {
+        if (typeof _hasActiveTasks === 'undefined' || _hasActiveTasks !== false) checkDownloadProgress();
+    }
     const body = document.getElementById('cache_grid_body');
     body.innerHTML = '<div class="text-center text-muted py-5"><i class="fas fa-spinner fa-spin me-1"></i>加载中...</div>';
 
@@ -265,7 +274,9 @@ async function loadCachePage(page) {
     if (_cacheLanguages.size > 0) params += '&language=' + encodeURIComponent(getCacheSelectedLanguages().join(','));
 
     const resp = await fetch(API + params);
+    if (seq !== _cacheLoadSeq) return;
     const data = await resp.json();
+    if (seq !== _cacheLoadSeq) return;
 
     if (!data.ok) {
         body.innerHTML = '<div class="text-center text-danger py-5">' + escapeHtml(data.error || '加载失败') + '</div>';
@@ -276,7 +287,7 @@ async function loadCachePage(page) {
     _cacheTotal = data.total || 0;
     renderCacheGrid();
     renderCachePagination();
-    loadSearchPresets();
+    if (_presetsDirty) loadSearchPresets();
 }
 
 function renderCacheBatchBar() {
@@ -486,31 +497,37 @@ function renderCacheGrid() {
 function renderCachePagination() {
     const el = document.getElementById('cache_pagination');
     if (!el) return;
-    var totalPages = Math.ceil(_cacheTotal / _cachePerPage);
-    if (totalPages <= 1) { el.innerHTML = ''; return; }
+    var totalPages = Math.max(1, Math.ceil(_cacheTotal / _cachePerPage));
+    // totalPages 只有 1 页时也保留「共 N 条」与「每页 30/60」—— 否则筛选到不足一页时整条信息消失
+    var pager = '';
+    if (totalPages > 1) {
+        pager += '<nav aria-label="Cache pagination"><ul class="pagination pagination-sm mb-0">';
+        pager += '<li class="page-item' + (_cachePage <= 1 ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage - 1) + ')">&laquo;</a></li>';
+        var start = Math.max(1, _cachePage - 2);
+        var end = Math.min(totalPages, _cachePage + 2);
+        if (start > 1) {
+            pager += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(1)">1</a></li>';
+            if (start > 2) pager += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
+        }
+        for (var i = start; i <= end; i++) {
+            pager += '<li class="page-item' + (i === _cachePage ? ' active' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + i + ')">' + i + '</a></li>';
+        }
+        if (end < totalPages) {
+            if (end < totalPages - 1) pager += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
+            pager += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + totalPages + ')">' + totalPages + '</a></li>';
+        }
+        pager += '<li class="page-item' + (_cachePage >= totalPages ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage + 1) + ')">&raquo;</a></li>';
+        pager += '</ul></nav>';
+    }
     var html = '<div class="d-flex flex-wrap align-items-center justify-content-center gap-3">';
-    html += '<nav aria-label="Cache pagination"><ul class="pagination pagination-sm mb-0">';
-    html += '<li class="page-item' + (_cachePage <= 1 ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage - 1) + ')">&laquo;</a></li>';
-    var start = Math.max(1, _cachePage - 2);
-    var end = Math.min(totalPages, _cachePage + 2);
-    if (start > 1) {
-        html += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(1)">1</a></li>';
-        if (start > 2) html += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
-    }
-    for (var i = start; i <= end; i++) {
-        html += '<li class="page-item' + (i === _cachePage ? ' active' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + i + ')">' + i + '</a></li>';
-    }
-    if (end < totalPages) {
-        if (end < totalPages - 1) html += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
-        html += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + totalPages + ')">' + totalPages + '</a></li>';
-    }
-    html += '<li class="page-item' + (_cachePage >= totalPages ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage + 1) + ')">&raquo;</a></li>';
-    html += '</ul></nav>';
+    html += pager;
     html += '<span class="text-muted small me-2">共 ' + _cacheTotal + ' 条</span>';
-    html += '<div class="input-group input-group-sm" style="width:150px"><span class="input-group-text">跳转</span>' +
+    if (totalPages > 1) {
+        html += '<div class="input-group input-group-sm" style="width:150px"><span class="input-group-text">跳转</span>' +
         '<input type="number" class="form-control" id="cache_page_jump" value="' + _cachePage + '" min="1" max="' + totalPages + '" onkeydown="if(event.key===\'Enter\')cacheJumpPage(' + totalPages + ')">' +
         '<button type="button" class="btn btn-outline-primary" onclick="cacheJumpPage(' + totalPages + ')">确定</button>' +
         '</div>';
+    }
     html += '<div class="d-flex align-items-center gap-1 text-nowrap"><span class="text-muted small">每页</span>' +
         '<div class="btn-group btn-group-sm" role="group" aria-label="每页显示数量">' +
         '<button type="button" class="btn ' + (_cachePerPage === 30 ? 'btn-primary' : 'btn-outline-secondary') + '" onclick="setCachePerPage(30)">30</button>' +
@@ -720,6 +737,7 @@ async function loadSearchPresets() {
     var row = document.getElementById('saved_presets_row');
     var count = document.getElementById('bookmark_count');
     if (!row) return;
+    _presetsDirty = false;
     var res = await api('list_search_presets', { params: { action: 'list_search_presets' } });
     if (!res.ok || !res.presets || res.presets.length === 0) {
         row.innerHTML = '';
@@ -1028,33 +1046,25 @@ function showCacheDetail(idx) {
     var detailTitles = getCacheDisplayTitles(gallery);
     if (titleEl) titleEl.textContent = detailTitles.primary;
 
-    var tagsHtml = '';
-    var grouped = parseGalleryTagsForDisplay(gallery.tags_cn || gallery.tags);
-    // 过滤：如果图库本身有 category 值，不再在 tag 区重复显示 category 类 tag
-    if (grouped && gallery.category) { delete grouped['category']; }
-    if (grouped && Object.keys(grouped).length > 0) {
-        var typeLabels = { 'artist':'作者', 'parody':'原作', 'character':'角色', 'group':'社团', 'male':'男性', 'female':'女性', 'language':'语言', 'category':'分类', 'mixed':'混合', 'cosplayer':'Coser', 'other':'其他' };
-        var typeColors = { 'artist':'#e74c3c', 'male':'#3498db', 'female':'#e91e63', 'parody':'#9b59b6', 'character':'#27ae60', 'group':'#f39c12', 'language':'#0dcaf0', 'category':'#95a5a6', 'mixed':'#607d8b', 'cosplayer':'#00bcd4', 'other':'#6b7280' };
-        var order = ['parody', 'character', 'artist', 'group', 'male', 'female', 'cosplayer', 'mixed', 'language', 'category', 'other'];
-        tagsHtml = order.map(function(type) {
-            if (!grouped[type] || grouped[type].length === 0) return '';
-            var color = typeColors[type] || '#6b7280';
-            var label = typeLabels[type] || type;
-            var badges = grouped[type].map(function(tag) {
-                var display = tag.display || tag.cn || tag.raw;
-                var tooltip = tag.tooltip || display;
-                var cnArg = tag.cn || (tag.display && tag.display !== tag.raw ? tag.display : '');
-                return '<span class="badge me-1 mb-1" style="background:' + color + ';font-size:.75rem;cursor:pointer" title="' + escapeAttr(tooltip) + '" onclick="addTagToCacheSearch(\'' + escapeAttr(tag.type) + '\',\'' + escapeAttr(tag.raw) + '\',\'' + escapeAttr(cnArg) + '\')">' + escapeHtml(display) + '</span>';
-            }).join('');
-            return '<div class="mb-1"><span class="small fw-semibold me-2" style="color:' + color + ';min-width:40px;display:inline-block">' + label + ':</span>' + badges + '</div>';
-        }).filter(function(s) { return s; }).join('');
-    }
+    // 分类/语言走跨页统一的译名函数（gallery.js 里的 compactGalleryCategory/Language），
+    // 缺失时退回原文，避免图库页有依赖顺序导致这里报错
+    var compactCat = function (v) {
+        return (typeof compactGalleryCategory === 'function') ? compactGalleryCategory(v) : (v || '');
+    };
+    var compactLang = function (v) {
+        if (typeof compactGalleryLanguage === 'function') {
+            var c = compactGalleryLanguage(v);
+            return ({ '日': '日语', '中': '中文', '无字': '无字', '去字': '去字' })[c] || c;
+        }
+        return v || '';
+    };
 
+    // tags 已从列表接口剥离（占响应体积 75%），先渲染骨架，再按需拉这一条的完整字段
     bodyEl.innerHTML =
         '<div class="row g-3">' +
         '<div class="col-md-4">' +
         (gallery.thumb_url
-            ? '<div style="background:#1a1a1a;border-radius:0.375rem;display:flex;align-items:center;justify-content:center;min-height:200px"><img src="' + gallery.thumb_url + '" class="img-fluid rounded" alt="cover" style="max-width:100%;max-height:400px;object-fit:contain"></div>'
+            ? '<div style="background:#1a1a1a;border-radius:0.375rem;display:flex;align-items:center;justify-content:center;min-height:200px"><img src="' + escapeAttr(gallery.thumb_url) + '" class="img-fluid rounded" alt="cover" style="max-width:100%;max-height:400px;object-fit:contain"></div>'
             : '<div style="aspect-ratio:3/4;background:#f0f0f0;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:3rem"><i class="far fa-image"></i></div>') +
         '</div>' +
         '<div class="col-md-8">' +
@@ -1063,13 +1073,13 @@ function showCacheDetail(idx) {
         (detailTitles.secondary ? '<tr><td class="text-muted">原标题</td><td><small class="text-muted">' + escapeHtml(detailTitles.secondary) + '</small></td></tr>' : '') +
         (gallery.artist ? '<tr><td class="text-muted">作者</td><td>' + escapeHtml(gallery.artist) + '</td></tr>' : '') +
         (gallery.group_name ? '<tr><td class="text-muted">社团</td><td>' + escapeHtml(gallery.group_name) + '</td></tr>' : '') +
-                '<tr><td class="text-muted">分类</td><td><span class="badge" style="background:' + catColor + '">' + escapeHtml(gallery.category || '') + '</span></td></tr>' +
-        (lang ? '<tr><td class="text-muted">语言</td><td><span style="color:' + langColorVal + '">' + escapeHtml(lang) + '</span></td></tr>' : '') +
+        '<tr><td class="text-muted">分类</td><td><span class="cache-tag-badge cache-tag-static" style="--tag-c:' + catColor + '">' + escapeHtml(compactCat(gallery.category)) + '</span></td></tr>' +
+        (lang ? '<tr><td class="text-muted">语言</td><td><span class="cache-tag-badge cache-tag-static" style="--tag-c:' + langColorVal + '">' + escapeHtml(compactLang(lang)) + '</span><small class="text-muted ms-2">' + escapeHtml(lang) + '</small></td></tr>' : '') +
         '<tr><td class="text-muted">页数</td><td>' + (gallery.total_pages || 0) + 'p</td></tr>' +
         (gallery.uploaded_at ? '<tr><td class="text-muted">上传日期</td><td>' + escapeHtml(gallery.uploaded_at) + '</td></tr>' : '') +
         '<tr><td class="text-muted">下载状态</td><td>' + (gallery.is_local ? '<span class="text-success"><i class="fas fa-check me-1"></i>已下载</span>' : '<span class="text-muted">未下载</span>') + '</td></tr>' +
         '</table>' +
-        (tagsHtml ? '<div class="mt-2 pt-2 border-top">' + tagsHtml + '</div>' : '') +
+        '<div class="mt-2 pt-2 border-top" id="cache_detail_tags"><span class="text-muted small"><i class="fas fa-spinner fa-spin me-1"></i>标签加载中…</span></div>' +
         '</div>' +
         '</div>';
 
@@ -1078,6 +1088,54 @@ function showCacheDetail(idx) {
         var modal = bootstrap.Modal.getOrCreateInstance(modalEl);
         modal.show();
     }
+
+    // 按需取 tags/tags_cn（也用返回值校正 is_local，列表里的标记可能是几分钟前的）
+    var reqSid = gallery.source_id;
+    fetch(API + '?action=cache_detail&source=' + encodeURIComponent(gallery.source || 'exhentai') +
+          '&source_id=' + encodeURIComponent(reqSid))
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+            var box = document.getElementById('cache_detail_tags');
+            if (!box) return;                       // 弹窗已关或已切换
+            var g2 = (res && res.ok && res.gallery) || null;
+            if (!g2) {
+                box.innerHTML = '<span class="text-danger small">标签加载失败' +
+                    (res && res.error ? '：' + escapeHtml(res.error) : '') + '</span>';
+                return;
+            }
+            if (g2.is_local !== undefined && g2.is_local !== gallery.is_local) {
+                gallery.is_local = g2.is_local;
+                if (typeof updateCacheCardState === 'function') updateCacheCardState(reqSid);
+            }
+            var grouped = parseGalleryTagsForDisplay(g2.tags_cn || g2.tags);
+            if (grouped && g2.category) { delete grouped['category']; }
+            if (!grouped || Object.keys(grouped).length === 0) {
+                box.innerHTML = '<span class="text-muted small">无标签</span>';
+                return;
+            }
+            var typeLabels = { 'artist':'作者', 'parody':'原作', 'character':'角色', 'group':'社团', 'male':'男性', 'female':'女性', 'language':'语言', 'category':'分类', 'mixed':'混合', 'cosplayer':'Coser', 'other':'其他' };
+            var typeColors = { 'artist':'#e74c3c', 'male':'#3498db', 'female':'#e91e63', 'parody':'#9b59b6', 'character':'#27ae60', 'group':'#f39c12', 'language':'#0dcaf0', 'category':'#95a5a6', 'mixed':'#607d8b', 'cosplayer':'#00bcd4', 'other':'#6b7280' };
+            var order = ['parody', 'character', 'artist', 'group', 'male', 'female', 'cosplayer', 'mixed', 'language', 'category', 'other'];
+            // 每类一行，行内 flex 换行：行高由 badge 自身高度决定。
+            // 原来用 inline + 父级 line-height 19.5px，badge 实际 23px，每行少算 3.5px，多行累积成垂直重叠。
+            box.className = 'cache-tag-list';
+            box.innerHTML = order.map(function (type) {
+                if (!grouped[type] || grouped[type].length === 0) return '';
+                var color = typeColors[type] || '#6b7280';
+                var label = typeLabels[type] || type;
+                var badges = grouped[type].map(function (tag) {
+                    var display = tag.display || tag.cn || tag.raw;
+                    var tooltip = tag.tooltip || display;
+                    var cnArg = tag.cn || (tag.display && tag.display !== tag.raw ? tag.display : '');
+                    return '<span class="cache-tag-badge" style="--tag-c:' + color + '" title="' + escapeAttr(tooltip) + '" onclick="addTagToCacheSearch(\'' + escapeAttr(tag.type) + '\',\'' + escapeAttr(tag.raw) + '\',\'' + escapeAttr(cnArg) + '\')">' + escapeHtml(display) + '</span>';
+                }).join('');
+                return '<div class="cache-tag-row"><span class="cache-tag-type" style="--tag-c:' + color + '">' + label + ':</span>' + badges + '</div>';
+            }).filter(function (s) { return s; }).join('');
+        })
+        .catch(function (e) {
+            var box = document.getElementById('cache_detail_tags');
+            if (box) box.innerHTML = '<span class="text-danger small">标签加载失败：' + escapeHtml(e.message || String(e)) + '</span>';
+        });
 }
 
 async function pollVerifyStatus() {
