@@ -184,6 +184,40 @@ button.cat-tag.active::before { background: var(--accent); opacity: 1; }
 .downloads-tray.collapsed .downloads-tray-toggle i { transform: rotate(180deg); }
 .downloads-tray .text-muted { color: var(--text-3) !important; }
 
+/* 下载/爬取任务行：单行横排（图标 · 标题 · 进度条 · 百分比 · 状态 · 操作） */
+.tray-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 12.5px; color: var(--text-2);
+  min-width: 0;
+}
+.tray-row:last-child { border-bottom: 0; }
+.tray-row > * { flex-shrink: 0; }
+.tray-row .badge { font-size: 11px; font-weight: 500; padding: 3px 7px; border-radius: 4px; }
+.tray-row .tray-title {
+  flex: 0 1 240px; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text);
+}
+.tray-row .tray-bar {
+  flex: 1 1 160px; min-width: 100px; height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden;
+}
+.tray-row .tray-bar-fill {
+  height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .3s;
+}
+.tray-row .tray-pct { min-width: 56px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.tray-row .tray-status {
+  flex: 0 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3);
+}
+.tray-row .btn { line-height: 1; }
+/* 下载行来源徽章（download.js 输出 badge-ex / badge-nh，此前全站无配色 → 透明） */
+.tray-row .badge-ex { background: #5b3a2e; color: #f0d9cd; }
+.tray-row .badge-nh { background: #2b4a3c; color: #cfe8da; }
+
+@media (max-width: 720px) {
+  .tray-row { flex-wrap: wrap; row-gap: 4px; }
+  .tray-row .tray-title { flex: 1 1 100%; }
+  .tray-row .tray-bar { flex: 1 1 120px; }
+  .tray-row .tray-status { flex: 1 1 100%; }
+}
+
 /* ── 5. 阅读器 / 压缩比较（暗色工作区） ────────────────── */
 #reader_page { position: fixed; inset: 0; z-index: 1050; display: flex; flex-direction: column; background: var(--bg); }
 #reader_page.section-hidden { display: none !important; }
@@ -1187,6 +1221,8 @@ body.modal-open { overflow: hidden; }
   flex: 1 1 auto; min-width: 0; min-height: 0; height: 100%;
   display: flex; align-items: center; justify-content: center; gap: 6px;
 }
+/* 28.2b 双页按右开本：页码小的在右、大的在左（DOM 顺序仍是 main→second） */
+.page-stage.is-spread { flex-direction: row-reverse; }
 /* 权重高于 §24 的 .reader-main img{max-width:100%;max-height:100%} */
 .reader-main .page-img {
   flex: 0 0 auto; height: 100%; width: auto; max-width: 100%;
@@ -1351,6 +1387,14 @@ body.modal-open { overflow: hidden; }
 #cache_grid .gallery-card > .card-info-body a,
 #cache_grid .gallery-card > .card-info-body button { pointer-events: auto; }
 
+/* 缓存卡标题：盖板展开时（桌面 hover / 触屏点页数钉住的 data-open / 键盘 focus-within）
+   单独放行 pointer-events，用于点标题打开详情弹窗。收起态仍穿透给封面多选。 */
+#cache_grid .gallery-card:hover > .card-info-body .title-double-clamp,
+#cache_grid .gallery-card:focus-within > .card-info-body .title-double-clamp,
+#cache_grid .gallery-card[data-open="true"] > .card-info-body .title-double-clamp {
+  pointer-events: auto; cursor: pointer;
+}
+
 /* 选中态 */
 #cache_grid .gallery-card.is-selected {
   border-color: var(--accent);
@@ -1382,10 +1426,62 @@ body.modal-open { overflow: hidden; }
 }
 
 /* 缓存页沿用图库的页数标记：放在封面里，纯标记不可点（不压信息区按钮行） */
-#cache_grid .gallery-card .cache-page-count { cursor: default; }
+#cache_grid .gallery-card .cache-page-count { cursor: pointer; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+#cache_grid .gallery-card .cache-page-count:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #cache_grid .gallery-card .cache-page-count:active { transform: none; }
 @media (max-width: 639px) {
   #cache_grid .gallery-card .cache-page-count {
     font-size: 22px !important; right: 8px; bottom: 7px; padding: 3px 7px 4px !important;
   }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   §31 缓存详情弹窗 · 标签区
+   ──────────────────────────────────────────────────────────────
+   历史问题：标签用 inline + 父级 line-height:19.5px，而 badge 实际 23px 高
+   （12px 字 + 上下 3px padding + 1px 边框），每行少算 3.5px，标签一多
+   就垂直重叠。改成 flex 换行后行高由 badge 自身决定，不再依赖父级 line-height。
+
+   配色用 --tag-c 传类型色 + color-mix 按主题插值：
+   原先内联写死「向白插值 42%」，在深色主题下对比度 7~8 很好，
+   但浅色主题（白底）上只有 2.2~2.5，等于看不见。深浅两套必须分开算。
+   ══════════════════════════════════════════════════════════════ */
+.cache-tag-list { display: flex; flex-direction: column; gap: 5px; }
+
+.cache-tag-row {
+  display: flex; flex-wrap: wrap; align-items: flex-start;
+  gap: 4px 5px; min-width: 0;
+}
+
+/* 类型标签（原作/作者/男性/…）：固定宽度的左侧前缀，不参与换行 */
+.cache-tag-type {
+  flex: 0 0 44px; font-size: 11.5px; font-weight: 600; line-height: 20px;
+  color: var(--tag-c, var(--text-2)); white-space: nowrap;
+}
+
+.cache-tag-badge {
+  display: inline-flex; align-items: center; flex: 0 0 auto;
+  height: 20px; padding: 0 7px; border-radius: 5px;
+  font-size: 11px; font-weight: 500; line-height: 1;
+  white-space: nowrap; cursor: pointer;
+  background: color-mix(in srgb, var(--tag-c, #6b7280) 16%, transparent);
+  color: color-mix(in srgb, var(--tag-c, #6b7280) 66%, #fff);
+  border: 1px solid color-mix(in srgb, var(--tag-c, #6b7280) 45%, transparent);
+  transition: background-color .12s ease, border-color .12s ease;
+}
+.cache-tag-badge:hover {
+  background: color-mix(in srgb, var(--tag-c, #6b7280) 28%, transparent);
+  border-color: color-mix(in srgb, var(--tag-c, #6b7280) 70%, transparent);
+}
+/* 不可点的（分类/语言）不显示手型与 hover */
+.cache-tag-static { cursor: default; }
+.cache-tag-static:hover { background: color-mix(in srgb, var(--tag-c, #6b7280) 16%, transparent); border-color: color-mix(in srgb, var(--tag-c, #6b7280) 45%, transparent); }
+
+/* 浅色主题：向黑插值才有对比度（向白插值在白底上只有 2.2:1） */
+[data-theme="light"] .cache-tag-badge {
+  color: color-mix(in srgb, var(--tag-c, #6b7280) 80%, #000);
+  border-color: color-mix(in srgb, var(--tag-c, #6b7280) 50%, transparent);
+}
+[data-theme="light"] .cache-tag-type {
+  color: color-mix(in srgb, var(--tag-c, var(--text-2)) 86%, #000);
 }

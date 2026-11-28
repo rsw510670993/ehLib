@@ -258,36 +258,81 @@ async def cmd_crawl(args: argparse.Namespace, config: Config, db: Database) -> N
             if queue_job_id:
                 await db.set_search_cache_origin(args.source, [it.get("source_id", "") for it in items if it.get("source_id")], queue_job_id)
 
+            # 增量停止点判定（2026-11-28 上移）：判据只需要 uploaded_at，不依赖元数据抓取。
+            # 原实现跑在整页元数据抓完之后，命中停止点仍会白抓近 40 条 × 2 次限速请求
+            # （单 target 实测 196 秒里 HTTP 只占 0.6 秒）。
+            async def _update_stop_reason(sid: str, item: dict):
+                cached_state = cached_states.get(sid)
+                if cached_state is not None:
+                    cached_uploaded_at, _origin_job_id = cached_state
+                    if _cached_item_is_updated(cached_uploaded_at, item):
+                        print(f"  Cached gallery updated on site, not a stop point: {sid} (cached={cached_uploaded_at}, site={item.get('uploaded_at', '')})")
+                        return None
+                    return f"existing cache entry {sid}"
+                try:
+                    existing = await db.get_gallery(args.source, sid)
+                except Exception as e:
+                    print(f"  Check download status failed for {sid}: {e}")
+                    return None
+                if existing and existing.is_complete:
+                    if _is_updated_on_site(existing, item):
+                        print(f"  Gallery updated on site, not a stop point: {sid} (local={existing.uploaded_at}, site={item.get('uploaded_at', '')})")
+                        return None
+                    return f"already-downloaded gallery {sid}"
+                return None
+
+            def _apply_stop(_sid: str):
+                print(f"  Existing cache entry found: {_sid}, stopping further pages")
+                progress_file.write_text(json.dumps({
+                    "page": page,
+                    "next_cursor": next_cursor,
+                    "saved_ids": list(reserved_ids),
+                    "metadata_ids": list(metadata_done),
+                    "query": args.query,
+                }))
+                write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
+                remove_progress("crawl", CRAWL_TASK_ID)
+
             # 获取元数据和封面
             eligible_ids = set()
+            metadata_failed: list[str] = []
             for idx, item in enumerate(items, 1):
                 if cancel_file.exists():
                     raise KeyboardInterrupt()
                 sid = item.get("source_id", "")
                 if not sid:
                     continue
+                # 先判停再抓元数据：命中即退（页面按上传时间倒序，且 _cached_item_is_updated
+                # 会把「旧作被重新上传」排除在停止点之外）
+                if args.update:
+                    stop_reason = await _update_stop_reason(sid, item)
+                    if stop_reason:
+                        _apply_stop(sid)
+                        return False
                 if sid in metadata_done:
                     eligible_ids.add(sid)
                     continue
                 try:
-                    artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json = await site.fetch_metadata_and_thumb(sid, thumbs_dir, item.get("thumbnail", ""))
+                    # 只解析元数据，封面留到元数据落库之后再单独下载
+                    artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json = await site.fetch_metadata_and_thumb(sid, thumbs_dir, item.get("thumbnail", ""), download_thumb=False)
                     # 语种后置过滤：Language 属性不在选中集合内则从缓存剔除
                     # （保留在 reserved_ids 中，避免断点续传时重新入库）
                     if lang_filter and language and language not in lang_filter:
                         await db.delete_search_cache(args.source, sid)
-                        if thumb_path:
-                            try:
-                                Path(thumb_path).unlink(missing_ok=True)
-                            except Exception:
-                                pass
                         metadata_done.add(sid)
                         print(f"    Filtered out (language={language}): {sid}")
                         continue
-                    await db.update_search_cache_metadata(args.source, sid, artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json)
+                    # 先落元数据；thumb_path 传空串，靠 COALESCE 保护库里已有值
+                    await db.update_search_cache_metadata(args.source, sid, artist, "", uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json)
                     metadata_done.add(sid)
                     eligible_ids.add(sid)
                     print(f"    Metadata {idx}/{len(items)}: {sid} artist={artist} uploaded={uploaded_at}")
+                    # 封面单独下载，失败不影响已落库的元数据
+                    thumb_path = await site.fetch_thumb_only(sid, thumbs_dir, cover_url)
+                    if thumb_path:
+                        await db.update_search_cache_thumb_path(args.source, sid, thumb_path)
                 except Exception as e:
+                    metadata_failed.append(sid)
                     print(f"    Metadata failed for {sid}: {e}")
                 # save progress after each item
                 progress_file.write_text(json.dumps({
@@ -299,48 +344,10 @@ async def cmd_crawl(args: argparse.Namespace, config: Config, db: Database) -> N
                 }))
                 write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", len(items), idx, "running", f"Page {page}, metadata {idx}/{len(items)}")
 
-            # 更新模式：遇到历史缓存且上传日期一致的作品则停止翻页（但仍更新当前页元数据）
-            if args.update:
-                for item in items:
-                    sid = item.get("source_id", "")
-                    if not sid or sid not in eligible_ids:
-                        continue
-                    cached_state = cached_states.get(sid)
-                    if cached_state is not None:
-                        cached_uploaded_at, _origin_job_id = cached_state
-                        if _cached_item_is_updated(cached_uploaded_at, item):
-                            print(f"  Cached gallery updated on site, not a stop point: {sid} (cached={cached_uploaded_at}, site={item.get('uploaded_at', '')})")
-                            continue
-                        print(f"  Existing cache entry found: {sid}, stopping further pages")
-                        progress_file.write_text(json.dumps({
-                            "page": page,
-                            "next_cursor": next_cursor,
-                            "saved_ids": list(reserved_ids),
-                            "metadata_ids": list(metadata_done),
-                            "query": args.query,
-                        }))
-                        write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
-                        remove_progress("crawl", CRAWL_TASK_ID)
-                        return False
-                    try:
-                        existing = await db.get_gallery(args.source, sid)
-                        if existing and existing.is_complete:
-                            if _is_updated_on_site(existing, item):
-                                print(f"  Gallery updated on site, not a stop point: {sid} (local={existing.uploaded_at}, site={item.get('uploaded_at', '')})")
-                                continue
-                            print(f"  Already-downloaded gallery found: {sid}, stopping further pages")
-                            progress_file.write_text(json.dumps({
-                                "page": page,
-                                "next_cursor": next_cursor,
-                                "saved_ids": list(reserved_ids),
-                                "metadata_ids": list(metadata_done),
-                                "query": args.query,
-                            }))
-                            write_progress("crawl", CRAWL_TASK_ID, f"爬取: {args.query}", 0, page, "completed", f"已是最新，Page {page}")
-                            remove_progress("crawl", CRAWL_TASK_ID)
-                            return False
-                    except Exception as e:
-                        print(f"  Check download status failed for {sid}: {e}")
+            if metadata_failed:
+                print(f"METADATA_FAILED {len(metadata_failed)} items: {', '.join(metadata_failed)}")
+
+            # 增量停止点判定已上移到 item 循环内（2026-11-28），原页尾整块移除，不保留双份逻辑。
 
             # 保存进度文件（全页完成后）
             progress_file.write_text(json.dumps({
@@ -886,7 +893,7 @@ async def cmd_backfill_search_names(_args: argparse.Namespace, _config: Config, 
 
 
 async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: Config, db: Database) -> None:
-    """扫 exhentai 收藏夹 favcat (默认 0/1/9)，按作者维度生成 refresh_targets。"""
+    """扫 exhentai 收藏夹 favcat (默认 0/1/9；7/8 是用户刻意不自动爬的档)，按作者维度生成 refresh_targets。"""
     import random as random_module
     from datetime import datetime as datetime_module
     import aiosqlite as _aiosqlite
@@ -1095,7 +1102,7 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
 
         for favcat in favcats:
             page = 0
-            visited_max = -1
+            next_cursor = ""
             visited_any = False
             cat_seen: set[str] = set()
             while True:
@@ -1103,7 +1110,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     break
                 t_before = time.time()
                 try:
-                    page_items, max_page_idx = await site.fetch_favorites_page(favcat, page=page)
+                    page_items, next_cursor_new, page_total = await site.fetch_favorites_page(
+                        favcat, page=page, next_cursor=next_cursor
+                    )
                 except Exception as exc:
                     summary["errors"].append(f"list_favcat_{favcat}_page_{page}: {type(exc).__name__}: {exc}")
                     print(f"[favcat={favcat}] page {page} FAILED: {exc}", file=sys.stderr)
@@ -1120,10 +1129,11 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     list_intervals.append(t_after - t_before)
                 summary["favorites_list_pages_fetched"] += 1
                 visited_any = True
-                if visited_max < 0:
-                    visited_max = max_page_idx
-                visited_max = max(visited_max, max_page_idx)
-                list_plan_total_pages_by_favcat[int(favcat)] = max(1, int(max_page_idx or 0) + 1)
+                if page_total and page_total > 0:
+                    summary.setdefault("favcat_totals", {})[str(int(favcat))] = int(page_total)
+                    list_plan_total_pages_by_favcat[int(favcat)] = max(1, (int(page_total) + 49) // 50)
+                else:
+                    list_plan_total_pages_by_favcat[int(favcat)] = max(1, page + 1)
                 if pages_per_cat_int is not None:
                     list_plan_total_pages_by_favcat[int(favcat)] = min(
                         list_plan_total_pages_by_favcat[int(favcat)], int(pages_per_cat_int)
@@ -1141,7 +1151,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     "items_seen": int(summary["favorite_items_seen"] + len(page_items)),
                     "favcat": int(favcat),
                     "page": int(page),
-                    "max_page": int(max_page_idx or 0),
+                    "max_page": int(list_plan_total_pages_by_favcat[int(favcat)] - 1),
+                    "favcat_total": int(page_total or -1),
+                    "next_cursor": str(next_cursor_new or ""),
                 })
 
                 for it in page_items:
@@ -1158,11 +1170,13 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                         cat_seen.add(s)
                     _ = updated
 
-                if len(page_items) < 25 or page >= max_page_idx:
+                # exhentai 用 next 游标翻页；空游标或游标没前进 = 到底了
+                if not next_cursor_new or next_cursor_new == next_cursor:
                     break
+                next_cursor = next_cursor_new
                 page += 1
                 wait = random_module.uniform(LIST_DELAY_MIN, LIST_DELAY_MAX)
-                print(f"[favcat={favcat}] page {page-1}/{max_page_idx} done -> wait {wait:.1f}s")
+                print(f"[favcat={favcat}] page {page-1} done (cursor -> {next_cursor}) -> wait {wait:.1f}s")
                 await sleep(wait)
 
             if visited_any:
@@ -1345,6 +1359,9 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                 s = s.split("|", 1)[0].strip()
             # 去结尾 $（兼容直接写 artist:"xxx$" 的行尾）
             s = s.rstrip("$").strip()
+            # exhentai 的 tag key 用下划线编码空格（sakida_saki == sakida saki），
+            # 不归一就会把同一个作者写成两条对象
+            s = _re.sub(r"\s+", " ", s.replace("_", " ")).strip()
             # unquote 兜底（%xx 编码）
             if "%" in s:
                 try:
@@ -1437,6 +1454,46 @@ async def cmd_sync_exhentai_favorite_authors(args: argparse.Namespace, config: C
                     if _a_key not in artist_favcats:
                         artist_favcats[_a_key] = set()
                     artist_favcats[_a_key].update(_fcs)
+
+        # 5.5 关注标签（/mytags 里 Watched 的 artist）并入：作者不在收藏夹时靠 watch 也能进自动爬取对象
+        watched_stats = {"enabled": not bool(getattr(args, "no_watched", False)), "fetched": 0, "artist_tags": 0, "added": 0, "error": ""}
+        if watched_stats["enabled"]:
+            _emit_event({
+                "__kind": "stage",
+                "stage": "watched",
+                "message": "读取 mytags 关注标签",
+            })
+            try:
+                _watched_tags = await site.fetch_watched_tags()
+                watched_stats["fetched"] = len(_watched_tags)
+                _added_keys = []
+                for _wt in _watched_tags:
+                    if not _wt.get("watched") or _wt.get("hidden"):
+                        continue
+                    if str(_wt.get("ns") or "").lower() != "artist":
+                        continue
+                    watched_stats["artist_tags"] += 1
+                    _wkey = _normalize_artist_tagkey(_wt.get("key"))
+                    if not _wkey:
+                        continue
+                    if _wkey not in artist_favcats:
+                        _added_keys.append(_wkey)
+                    artist_favcats.setdefault(_wkey, set())
+                watched_stats["added"] = len(_added_keys)
+                watched_stats["artists"] = _added_keys
+            except Exception as exc:
+                watched_stats["error"] = f"{type(exc).__name__}: {exc}"
+                summary["errors"].append(f"mytags: {watched_stats['error']}")
+                print(f"[mytags] FAILED: {exc}", file=sys.stderr)
+        summary["watched_tags"] = watched_stats
+        _emit_event({
+            "__kind": "progress",
+            "stage": "watched",
+            "fetched": int(watched_stats["fetched"]),
+            "artist_tags": int(watched_stats["artist_tags"]),
+            "added": int(watched_stats["added"]),
+            "error": watched_stats["error"],
+        })
 
         summary["unique_artists"] = len(artist_favcats)
         summary["artists_tagkeys"] = sorted(artist_favcats.keys())
@@ -1759,12 +1816,13 @@ def main() -> None:
         "sync-exhentai-favorite-authors",
         help="Sync exhentai favorites favcats (0/1/9) and create/update author-level periodic refresh targets",
     )
-    sync_fav.add_argument("--favcats", default="0,1,9", help="Comma-separated favorite categories to sync (0-9). Default: 0,1,9")
+    sync_fav.add_argument("--favcats", default="0,1,9", help="Comma-separated favorite categories to sync (0-9). Default: 0,1,9 (slots 7/8 are deliberately excluded)")
     sync_fav.add_argument("--pages-per-cat", default=None, help="Max pages per favcat. Omit/empty = full scan.")
     sync_fav.add_argument("--max-detail", default=None, help="Max gallery detail pages to fetch for author extraction (smoke test).")
     sync_fav.add_argument("--dry-run", action="store_true", help="Do not write DB; only print what would be done.")
     sync_fav.add_argument("--no-upsert-name", action="store_true", help="Never overwrite the refresh_target name (protect user-customized names).")
     sync_fav.add_argument("--force-metadata", action="store_true", help="Force re-fetching gallery detail even if a cached artists_json already exists in remote_favorites.")
+    sync_fav.add_argument("--no-watched", action="store_true", help="Skip exhentai /mytags watched artist tags (default: include them as refresh targets).")
 
     recover = subparsers.add_parser("recover-orphans", help="Scan download dirs and recover galleries with no DB record")
     recover.add_argument("--source", choices=["nhentai", "exhentai"], help="Limit scan to a specific source")

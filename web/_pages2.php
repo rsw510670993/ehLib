@@ -121,6 +121,7 @@
                         <div class="card-head">
                             <h2>定时同步<span class="hint">每周只把已开启项加入普通爬取队列</span></h2>
                             <div class="actions">
+                                <button class="btn ghost sm" type="button" id="rt_add_btn" onclick="openRefreshTargetAddDialog()" title="手动把作者或检索条件加入定期刷新对象"><i class="fas fa-plus"></i><span>添加关注对象</span></button>
                                 <button class="btn ghost sm" type="button" id="sync_fav_btn" onclick="syncFavoriteAuthors()" title="从远程收藏夹扫描并注册作者刷新对象（带节流）"><i class="fas fa-cloud-arrow-down"></i><span>从远程收藏同步作者</span></button>
                                 <button class="btn danger sm d-none" type="button" id="sync_fav_cancel_btn" onclick="cancelSyncFavoriteAuthors()" title="终止当前同步任务"><i class="fas fa-stop"></i><span>终止同步</span></button>
                                 <button class="btn ghost sm icon-only" type="button" onclick="loadRefreshTargets()" title="刷新列表"><i class="fas fa-rotate"></i></button>
@@ -183,27 +184,16 @@
                         <button class="btn ghost sm icon-only" type="button" onclick="clearCrawlLog()" title="清理工作文件"><i class="fas fa-trash-can"></i></button>
                     </div>
 
-                    <div class="toolbar-row" style="margin-top:12px">
-                        <span class="toolbar-label">爬取分类</span>
-                        <div class="chips" id="crawl_category_tags">
-                            <button class="cat-tag active" data-cat="all" onclick="crawlToggleCategory(this)" style="--cat-color:#6d8bff">全部</button>
-                            <button class="cat-tag" data-cat="Doujinshi" onclick="crawlToggleCategory(this)" style="--cat-color:#e2565f">Doujinshi</button>
-                            <button class="cat-tag" data-cat="Manga" onclick="crawlToggleCategory(this)" style="--cat-color:#4a72c4">Manga</button>
-                            <button class="cat-tag" data-cat="Artist CG" onclick="crawlToggleCategory(this)" style="--cat-color:#8b5cc7">Artist CG</button>
-                            <button class="cat-tag" data-cat="Game CG" onclick="crawlToggleCategory(this)" style="--cat-color:#c07f34">Game CG</button>
-                            <button class="cat-tag" data-cat="Western" onclick="crawlToggleCategory(this)" style="--cat-color:#3f8a63">Western</button>
-                            <button class="cat-tag" data-cat="Non-H" onclick="crawlToggleCategory(this)" style="--cat-color:#7c8598">Non-H</button>
-                            <button class="cat-tag" data-cat="Image Set" onclick="crawlToggleCategory(this)" style="--cat-color:#3d8f9c">Image Set</button>
-                            <button class="cat-tag" data-cat="Cosplay" onclick="crawlToggleCategory(this)" style="--cat-color:#b7568f">Cosplay</button>
-                            <button class="cat-tag" data-cat="Asian Porn" onclick="crawlToggleCategory(this)" style="--cat-color:#8a6a4f">Asian Porn</button>
-                            <button class="cat-tag" data-cat="Misc" onclick="crawlToggleCategory(this)" style="--cat-color:#5b6b86">Misc</button>
+                    <div class="toolbar stacked" style="margin-top:12px">
+                        <div class="toolbar-row">
+                            <span class="toolbar-label">分类</span>
+                            <div class="chips" id="crawl_category_tags"></div>
                         </div>
-                    </div>
-
-                    <div class="toolbar-row">
-                        <span class="toolbar-label">爬取语言</span>
-                        <div class="chips" id="crawl_language_tags">
-                            <button class="cat-tag active" data-lang="all" onclick="crawlToggleLanguage(this)" style="--cat-color:#6d8bff">全部</button>
+                        <div class="toolbar-row">
+                            <span class="toolbar-label">语言</span>
+                            <div class="chips" id="crawl_language_tags">
+                                <button class="cat-tag active" data-lang="all" onclick="crawlToggleLanguage(this)" style="--cat-color:#6d8bff">全部</button>
+                            </div>
                         </div>
                     </div>
 

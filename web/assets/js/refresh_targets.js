@@ -148,14 +148,17 @@ async function loadRefreshTargets(page) {
         return;
     }
     el.innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle">' +
-        '<thead><tr><th>刷新</th><th>任务</th><th>检索条件</th><th>完成时间</th><th>来源</th></tr></thead><tbody>' +
+        '<thead><tr><th>刷新</th><th>任务</th><th>检索条件</th><th>完成时间</th><th>来源</th><th></th></tr></thead><tbody>' +
         targets.map(target => {
             const displayName = String(target.query_label || target.name || '').trim();
             const favcats = String(target.origin_favcats || '').trim();
+            const kind = String(target.origin_kind || '').trim();
             let originInfo;
-            if (favcats) {
+            if (kind === 'favorite_artist' || favcats) {
                 originInfo = '<span class="badge bg-light text-dark border"><i class="fas fa-sync me-1"></i>同步</span>' +
-                    '<span class="small text-muted ms-2 text-nowrap">favcat: ' + escapeHtml(favcats) + '</span>';
+                    (favcats ? '<span class="small text-muted ms-2 text-nowrap">favcat: ' + escapeHtml(favcats) + '</span>' : '');
+            } else if (kind === 'manual_tag') {
+                originInfo = '<span class="badge bg-light text-dark border"><i class="fas fa-bookmark me-1"></i>关注</span>';
             } else {
                 originInfo = '<span class="badge bg-light text-dark border"><i class="fas fa-pen me-1"></i>手动</span>';
             }
@@ -166,6 +169,7 @@ async function loadRefreshTargets(page) {
                 '<td class="text-break">' + queryCell + '</td>' +
                 '<td class="text-nowrap">' + escapeHtml(formatCrawlHistoryTime(target.completed_at || '')) + '</td>' +
                 '<td class="text-nowrap small">' + originInfo + '</td>' +
+                '<td class="text-end"><button class="btn ghost sm rt-del-btn" onclick="removeRefreshTarget(' + target.id + ')" title="移除该刷新对象"><i class="fas fa-trash-can"></i></button></td>' +
                 '</tr>';
         }).join('') + '</tbody></table></div>';
     renderRefreshTargetsPagination(parseInt(data.page, 10) || 1, parseInt(data.total, 10) || 0, parseInt(data.per_page, 10) || REFRESH_TARGETS_PER_PAGE);
@@ -193,6 +197,86 @@ async function toggleRefreshTarget(id, enabled, input) {
         return;
     }
     showToast(data.message || '刷新设置已更新', 'success');
+}
+
+function openRefreshTargetAddDialog() {
+    const modalEl = document.getElementById('rt_add_modal');
+    if (!modalEl || typeof bootstrap === 'undefined') {
+        showToast('当前页面不支持弹层', 'danger');
+        return;
+    }
+    const inputEl = document.getElementById('rt_add_input');
+    const resultEl = document.getElementById('rt_add_result');
+    const enabledEl = document.getElementById('rt_add_enabled');
+    const submitBtn = document.getElementById('rt_add_submit');
+    if (inputEl) inputEl.value = '';
+    if (resultEl) resultEl.innerHTML = '';
+    if (enabledEl) enabledEl.checked = true;
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '加入'; }
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    setTimeout(function () { if (inputEl) inputEl.focus(); }, 200);
+}
+
+async function submitRefreshTargets() {
+    const inputEl = document.getElementById('rt_add_input');
+    const resultEl = document.getElementById('rt_add_result');
+    const enabledEl = document.getElementById('rt_add_enabled');
+    const submitBtn = document.getElementById('rt_add_submit');
+    const raw = inputEl ? String(inputEl.value || '').trim() : '';
+    if (!raw) {
+        if (resultEl) resultEl.innerHTML = '<div class="text-danger">先把要添加的作者或检索条件贴进来</div>';
+        return;
+    }
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>提交中'; }
+    if (resultEl) resultEl.innerHTML = '<div class="text-muted"><i class="fas fa-spinner fa-spin me-1"></i>写入中…</div>';
+    const data = await api('add_refresh_targets', {
+        form: {
+            action: 'add_refresh_targets',
+            tags: raw,
+            enabled: (enabledEl && enabledEl.checked) ? '1' : ''
+        }
+    });
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = '加入'; }
+    if (!data.ok) {
+        if (resultEl) resultEl.innerHTML = '<div class="text-danger">' + escapeHtml(data.error || '提交失败') + '</div>';
+        return;
+    }
+    const items = Array.isArray(data.items) ? data.items : [];
+    const resultLabels = { created: '新建', updated: '更新', unchanged: '已存在' };
+    const resultColors = { created: 'text-success', updated: 'text-info', unchanged: 'text-muted' };
+    let html = '<div class="text-success mb-1">' + escapeHtml(data.message || '已加入') + '</div>';
+    if (items.length) {
+        html += '<div style="max-height:150px;overflow:auto">' + items.map(function (it) {
+            const r = String(it.result || '');
+            return '<div class="' + (resultColors[r] || 'text-muted') + '">' +
+                '<span class="me-1">[' + escapeHtml(resultLabels[r] || r) + ']</span>' +
+                '<code>' + escapeHtml(it.query || '') + '</code></div>';
+        }).join('') + '</div>';
+    }
+    if (Array.isArray(data.invalid) && data.invalid.length) {
+        html += '<div class="text-warning mt-1">无法解析：' + escapeHtml(data.invalid.join('、')) + '</div>';
+    }
+    if (resultEl) resultEl.innerHTML = html;
+    if (inputEl) inputEl.value = '';
+    showToast(data.message || '已加入', 'success');
+    loadRefreshTargets(1);
+}
+
+async function removeRefreshTarget(id) {
+    const confirmed = await confirmDialog({
+        title: '移除刷新对象',
+        message: '这条会从定期刷新列表里移除，已完成的爬取历史不受影响。',
+        okText: '移除',
+        okClass: 'btn-danger'
+    });
+    if (!confirmed) return;
+    const data = await api('delete_refresh_target', { form: { action: 'delete_refresh_target', id: id } });
+    if (!data.ok) {
+        showToast(data.error || '移除失败', 'danger');
+        return;
+    }
+    showToast(data.message || '已移除', 'success');
+    loadRefreshTargets();
 }
 
 async function syncFavoriteAuthors() {

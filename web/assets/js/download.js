@@ -84,7 +84,15 @@ async function doBatchDownload() {
             data = { ok: false, output: text || '批量下载返回了无效响应' };
         }
         showOutput('batch_output', data.output || '批量下载完成', !data.ok);
-        if (data.ok) showToast('批量下载完成!', 'success');
+        if (data.ok) {
+            showToast('批量下载完成!', 'success');
+            // 批量下载会改变 is_local，刷新当前缓存列表让「本地阅览」按钮即时出现
+            var _pageCacheEl = document.getElementById('page_cache');
+            if (_pageCacheEl && !_pageCacheEl.classList.contains('section-hidden') &&
+                typeof loadCachePage === 'function' && typeof _cachePage !== 'undefined') {
+                loadCachePage(_cachePage);
+            }
+        }
     } catch (err) {
         showOutput('batch_output', '批量下载失败: ' + (err.message || err), true);
     } finally {
@@ -127,6 +135,8 @@ let _retryActive = false;
 let _crawlActive = false;
 let _crawlEverSeen = false;
 let _trayManualCollapsed = false;
+// 最近一次进度检查是否发现有任务在跑；null=尚未检查过。cache.js 翻页时据此决定要不要补拉一次进度
+let _hasActiveTasks = null;
 
 function startProgressPoller() {
     if (_progressPoller) return;
@@ -241,6 +251,7 @@ async function checkDownloadProgress() {
     const data = await api('get_download_progress');
     _updateGlobalDownloadPill(data);
     const tasks = (data && data.tasks) || [];
+    _hasActiveTasks = tasks.length > 0;
 
     const card = document.getElementById('active_downloads_card');
     const body = document.getElementById('active_downloads_body');

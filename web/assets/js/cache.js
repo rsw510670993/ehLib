@@ -1,7 +1,7 @@
 // ─── Local Cache Index ───
 let _cacheResults = [];
 let _cachePage = 1;
-let _cachePerPage = 25;
+let _cachePerPage = 30;
 let _cacheTotal = 0;
 let _selectedIds = new Set();
 var CAT_COLORS = {
@@ -11,96 +11,106 @@ var CAT_COLORS = {
     'Misc': '#607d8b'
 };
 
-// ─── Category toggles (local cache) ───────────────────────
+// ─── Category chips (shared builder) ──────────────────────
+// 分类定义只此一份：key 是 exhentai 的英文分类键（传参/存库用），label 是中文显示名。
+// 缓存页与爬取页都调 buildCategoryTags()，避免两页各写一遍静态 HTML（爬取页以前还是英文）。
+var CATEGORY_DEFS = [
+    { key: 'Doujinshi',  label: '同人志',   color: '#e2565f' },
+    { key: 'Manga',      label: '漫画',     color: '#4a72c4' },
+    { key: 'Artist CG',  label: '艺术家CG', color: '#8b5cc7' },
+    { key: 'Game CG',    label: '游戏CG',   color: '#c07f34' },
+    { key: 'Western',    label: '西方',     color: '#3f8a63' },
+    { key: 'Non-H',      label: '非H',      color: '#7c8598' },
+    { key: 'Image Set',  label: '图集',     color: '#3d8f9c' },
+    { key: 'Cosplay',    label: '角色扮演', color: '#b7568f' },
+    { key: 'Asian Porn', label: '亚洲色情', color: '#8a6a4f' },
+    { key: 'Misc',       label: '其他',     color: '#5b6b86' }
+];
 
-function cacheToggleCategory(el) {
-    var allBtn = document.querySelector('#cache_category_tags .cat-tag[data-cat="all"]');
-    if (el.dataset.cat === 'all') {
-        var allActive = allBtn.classList.contains('active');
-        document.querySelectorAll('#cache_category_tags .cat-tag').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-        });
-    } else {
-        el.classList.toggle('active');
-        var allTags = document.querySelectorAll('#cache_category_tags .cat-tag[data-cat]:not([data-cat="all"])');
-        var activeTags = document.querySelectorAll('#cache_category_tags .cat-tag.active[data-cat]:not([data-cat="all"])');
-        if (activeTags.length === allTags.length) {
-            allBtn.classList.add('active');
-        } else {
-            allBtn.classList.remove('active');
-        }
-    }
-    // 显式触发：移除自动 cacheSearch()，等用户按"筛选"按钮或 Enter（符合 project_memory 偏好显式触发而非自动触发）
+// 幂等：同一个容器只构建一次。切页时 DOM 不销毁（section-hidden 只改 display），
+// 已构建的不重建，用户选中的分类状态因此不会被 loadCacheLanguages 之类的重复调用清掉。
+function buildCategoryTags(containerId, onToggleName) {
+    var box = document.getElementById(containerId);
+    if (!box || box.dataset.catBuilt === '1') return;
+    var html = '<button class="cat-tag active" data-cat="all" onclick="' + onToggleName + '(this)" style="--cat-color:#6d8bff">全部</button>';
+    CATEGORY_DEFS.forEach(function (c) {
+        html += '<button class="cat-tag" data-cat="' + c.key + '" onclick="' + onToggleName + '(this)" style="--cat-color:' + c.color + '">' + c.label + '</button>';
+    });
+    box.innerHTML = html;
+    box.dataset.catBuilt = '1';
 }
 
-function getCacheSelectedCategories() {
-    var allBtn = document.querySelector('#cache_category_tags .cat-tag[data-cat="all"]');
+function _catBox(containerId) {
+    return document.getElementById(containerId);
+}
+
+function _toggleCategoryChip(el, containerId) {
+    var box = _catBox(containerId);
+    if (!box || !el) return;
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
+    if (!allBtn) return;
+    if (el.dataset.cat === 'all') {
+        var allActive = allBtn.classList.contains('active');
+        box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.toggle('active', !allActive); });
+        return;
+    }
+    el.classList.toggle('active');
+    var allTags = box.querySelectorAll('.cat-tag[data-cat]:not([data-cat="all"])');
+    var activeTags = box.querySelectorAll('.cat-tag.active[data-cat]:not([data-cat="all"])');
+    allBtn.classList.toggle('active', activeTags.length === allTags.length);
+}
+
+function _selectedCategoryKeys(containerId) {
+    var box = _catBox(containerId);
+    if (!box) return null;
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
     if (allBtn && allBtn.classList.contains('active')) return null;
     var cats = [];
-    document.querySelectorAll('#cache_category_tags .cat-tag.active[data-cat]').forEach(function(t) {
+    box.querySelectorAll('.cat-tag.active[data-cat]').forEach(function (t) {
         if (t.dataset.cat !== 'all') cats.push(t.dataset.cat);
     });
     return cats.length > 0 ? cats : null;
 }
 
+// ─── Category toggles (local cache) ───────────────────────
+
+function cacheToggleCategory(el) { _toggleCategoryChip(el, 'cache_category_tags'); }
+function getCacheSelectedCategories() { return _selectedCategoryKeys('cache_category_tags'); }
 function resetCacheCategories() {
-    document.querySelectorAll('#cache_category_tags .cat-tag').forEach(function(t) { t.classList.add('active'); });
+    var box = _catBox('cache_category_tags');
+    if (!box) return;
+    box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.add('active'); });
 }
 
 // ─── Category toggles (crawl) ─────────────────────────────
 
-function crawlToggleCategory(el) {
-    var allBtn = document.querySelector('#crawl_category_tags .cat-tag[data-cat="all"]');
-    if (el.dataset.cat === 'all') {
-        var allActive = allBtn.classList.contains('active');
-        document.querySelectorAll('#crawl_category_tags .cat-tag').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-        });
-    } else {
-        el.classList.toggle('active');
-        var allTags = document.querySelectorAll('#crawl_category_tags .cat-tag[data-cat]:not([data-cat="all"])');
-        var activeTags = document.querySelectorAll('#crawl_category_tags .cat-tag.active[data-cat]:not([data-cat="all"])');
-        if (activeTags.length === allTags.length) {
-            allBtn.classList.add('active');
-        } else {
-            allBtn.classList.remove('active');
-        }
-    }
-}
-
-function getCrawlSelectedCategories() {
-    var allBtn = document.querySelector('#crawl_category_tags .cat-tag[data-cat="all"]');
-    if (allBtn && allBtn.classList.contains('active')) return null;
-    var cats = [];
-    document.querySelectorAll('#crawl_category_tags .cat-tag.active[data-cat]').forEach(function(t) {
-        if (t.dataset.cat !== 'all') cats.push(t.dataset.cat);
-    });
-    return cats.length > 0 ? cats : null;
-}
+function crawlToggleCategory(el) { _toggleCategoryChip(el, 'crawl_category_tags'); }
+function getCrawlSelectedCategories() { return _selectedCategoryKeys('crawl_category_tags'); }
 
 // 将分类列表应用到爬取标签组（书签恢复用）
 function _applyCrawlCategoryTags(cats) {
-    var sel = '#crawl_category_tags';
-    document.querySelectorAll(sel + ' .cat-tag').forEach(function(t) { t.classList.remove('active'); });
+    var box = _catBox('crawl_category_tags');
+    if (!box) return;
+    box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.remove('active'); });
     if (!cats || cats.length === 0) {
-        document.querySelectorAll(sel + ' .cat-tag').forEach(function(t) { t.classList.add('active'); });
+        box.querySelectorAll('.cat-tag').forEach(function (t) { t.classList.add('active'); });
         return;
     }
-    cats.forEach(function(c) {
-        var btn = document.querySelector(sel + ' .cat-tag[data-cat="' + c + '"]');
+    cats.forEach(function (c) {
+        var btn = box.querySelector('.cat-tag[data-cat="' + c + '"]');
         if (btn) btn.classList.add('active');
     });
-    var allBtn = document.querySelector(sel + ' .cat-tag[data-cat="all"]');
-    var allTags = document.querySelectorAll(sel + ' .cat-tag[data-cat]:not([data-cat="all"])');
-    var activeTags = document.querySelectorAll(sel + ' .cat-tag.active[data-cat]:not([data-cat="all"])');
+    var allBtn = box.querySelector('.cat-tag[data-cat="all"]');
+    var allTags = box.querySelectorAll('.cat-tag[data-cat]:not([data-cat="all"])');
+    var activeTags = box.querySelectorAll('.cat-tag.active[data-cat]:not([data-cat="all"])');
     if (allBtn && activeTags.length === allTags.length) allBtn.classList.add('active');
 }
 
 // ─── Language tags (shared builder) ───────────────────────
 // 常用语种固定显示在折叠栏外（speechless 在外，english 收进折叠栏）
 var LANG_PRIORITY = ['japanese', 'chinese', 'speechless', 'text cleaned'];
-// 默认选中：中日+speechless+text cleaned
-var LANG_DEFAULTS = ['japanese', 'chinese', 'speechless', 'text cleaned'];
+// 默认选中日语（2026-11-23 用户定）：缓存浏览打开即只看日文作品，点「全部」可放开
+var LANG_DEFAULTS = ['japanese'];
 
 async function _fetchSiteLanguages() {
     try {
@@ -113,26 +123,20 @@ async function _fetchSiteLanguages() {
     }
 }
 
-function toggleLanguageCollapse(btn) {
-    var content = btn.parentElement.querySelector('.language-collapse-content');
-    var collapsed = content.classList.toggle('collapsed');
-    btn.textContent = btn.dataset.label + (collapsed ? ' ▸' : ' ▾');
-}
-
-// 渲染一组语言标签：常用语种在折叠栏外，其余进折叠栏；点亮状态以 stateSet 为准
+// 渲染语言标签：只出常用语种（日/中/无字/去字）。其他语种（english/korean/thai…）
+// 用户明确不要——本来就不在下载范围，折叠区去掉；同时清理历史选中项，避免不可见的过滤残留。
 function _buildLanguageTags(container, langs, stateSet, onToggle) {
-    var work = (langs || []).slice();
-    LANG_PRIORITY.forEach(function(p) {
-        var idx = work.indexOf(p);
-        if (idx !== -1) work.splice(idx, 1);
-    });
-    work.sort();
+    if (stateSet && typeof stateSet.delete === 'function') {
+        Array.from(stateSet).forEach(function(l) {
+            if (LANG_PRIORITY.indexOf(l) === -1) stateSet.delete(l);
+        });
+    }
     container.innerHTML = '';
 
     var allBtn = document.createElement('button');
     allBtn.className = 'cat-tag';
     allBtn.dataset.lang = 'all';
-    allBtn.style.setProperty('--cat-color', '#0d6efd');
+    allBtn.style.setProperty('--cat-color', '#6d8bff');
     allBtn.textContent = '全部';
     allBtn.onclick = function() { onToggle(this); };
     container.appendChild(allBtn);
@@ -142,55 +146,32 @@ function _buildLanguageTags(container, langs, stateSet, onToggle) {
         btn.className = 'cat-tag' + (stateSet.has(l) ? ' active' : '');
         btn.dataset.lang = l;
         btn.style.setProperty('--cat-color', '#6b7280');
-        btn.textContent = l;
+        // 显示走紧凑译名（日/中/无字/去字），data-lang 仍保留原文给筛选逻辑
+        btn.textContent = (typeof compactGalleryLanguage === 'function') ? compactGalleryLanguage(l) : l;
+        btn.title = l;
         btn.onclick = function() { onToggle(this); };
         container.appendChild(btn);
     });
-
-    if (work.length > 0) {
-        var wrapper = document.createElement('div');
-        wrapper.className = 'language-collapse-wrapper';
-
-        var toggleBtn = document.createElement('button');
-        toggleBtn.className = 'cat-tag language-collapse-toggle';
-        toggleBtn.dataset.label = '其他语言 (' + work.length + ')';
-        toggleBtn.textContent = toggleBtn.dataset.label + ' ▸';
-        toggleBtn.onclick = function() { toggleLanguageCollapse(this); };
-        wrapper.appendChild(toggleBtn);
-
-        var content = document.createElement('div');
-        content.className = 'language-collapse-content collapsed';
-        work.forEach(function(l) {
-            var btn = document.createElement('button');
-            btn.className = 'cat-tag' + (stateSet.has(l) ? ' active' : '');
-            btn.dataset.lang = l;
-            btn.style.setProperty('--cat-color', '#6b7280');
-            btn.textContent = l;
-            btn.onclick = function() { onToggle(this); };
-            content.appendChild(btn);
-        });
-        wrapper.appendChild(content);
-        container.appendChild(wrapper);
-    }
+    _syncLanguageAllState(container);
 }
 
-// 同步「全部」按钮点亮状态
+// 同步「全部」按钮点亮状态：空选择 = 不过滤 = 全部
 function _syncLanguageAllState(container) {
     var allBtn = container.querySelector('.cat-tag[data-lang="all"]');
     if (!allBtn) return;
     var allTags = container.querySelectorAll('.cat-tag[data-lang]:not([data-lang="all"])');
     var activeTags = container.querySelectorAll('.cat-tag.active[data-lang]:not([data-lang="all"])');
-    allBtn.classList.toggle('active', allTags.length > 0 && activeTags.length === allTags.length);
+    allBtn.classList.toggle('active', activeTags.length === 0 || activeTags.length === allTags.length);
 }
 
 function _toggleLanguageTag(el, container, stateSet) {
     if (el.dataset.lang === 'all') {
-        var allActive = el.classList.contains('active');
+        // 「全部」= 清空筛选（不过滤），自身保持点亮
         stateSet.clear();
-        container.querySelectorAll('.cat-tag[data-lang]').forEach(function(t) {
-            t.classList.toggle('active', !allActive);
-            if (!allActive && t.dataset.lang !== 'all') stateSet.add(t.dataset.lang);
+        container.querySelectorAll('.cat-tag[data-lang]:not([data-lang="all"])').forEach(function(t) {
+            t.classList.remove('active');
         });
+        el.classList.add('active');
     } else {
         el.classList.toggle('active');
         if (el.classList.contains('active')) stateSet.add(el.dataset.lang);
@@ -199,7 +180,7 @@ function _toggleLanguageTag(el, container, stateSet) {
     }
 }
 
-// 重置为默认语种（中日+speechless+text cleaned）并同步 DOM
+// 重置为默认语种（默认空=不过滤）并同步 DOM
 function _resetLanguageTags(container, stateSet) {
     stateSet.clear();
     LANG_DEFAULTS.forEach(function(l) { stateSet.add(l); });
@@ -238,7 +219,8 @@ function resetCacheLanguage() {
 }
 
 async function loadCacheLanguages() {
-    // 默认中日+speechless+text cleaned 在 fetch 前就设置好，loadCachePage 能立刻生效
+    buildCategoryTags('cache_category_tags', 'cacheToggleCategory');
+    // 默认不选（空=不过滤），在 fetch 前就设置好，loadCachePage 能立刻生效
     _cacheLanguages = new Set(LANG_DEFAULTS);
     var langs = await _fetchSiteLanguages();
     _buildLanguageTags(document.getElementById('cache_language_tags'), langs, _cacheLanguages, cacheToggleLanguage);
@@ -258,6 +240,7 @@ function getCrawlSelectedLanguages() {
 }
 
 async function loadCrawlLanguages() {
+    buildCategoryTags('crawl_category_tags', 'crawlToggleCategory');
     _crawlLanguages = new Set(LANG_DEFAULTS);
     var langs = await _fetchSiteLanguages();
     _buildLanguageTags(document.getElementById('crawl_language_tags'), langs, _crawlLanguages, crawlToggleLanguage);
@@ -265,9 +248,18 @@ async function loadCrawlLanguages() {
 
 // ─── Local cache listing ─────────────────────────────────
 
+var _cacheLoadSeq = 0;
+var _presetsDirty = true;
+
 async function loadCachePage(page) {
     _cachePage = page || 1;
-    checkDownloadProgress();
+    // 请求序号：快速连点翻页/叠加筛选时，旧响应返回后直接丢弃，避免覆盖新结果
+    var seq = ++_cacheLoadSeq;
+    // 托盘已有 2s 轮询（download.js 的 _progressPoller）在跑时，不必每翻一页再拉一次进度；
+    // 轮询没启动时也只在「上次发现有任务在跑」或「还不知道有没有任务」时才补拉
+    if (typeof _progressPoller === 'undefined' || !_progressPoller) {
+        if (typeof _hasActiveTasks === 'undefined' || _hasActiveTasks !== false) checkDownloadProgress();
+    }
     const body = document.getElementById('cache_grid_body');
     body.innerHTML = '<div class="text-center text-muted py-5"><i class="fas fa-spinner fa-spin me-1"></i>加载中...</div>';
 
@@ -282,7 +274,9 @@ async function loadCachePage(page) {
     if (_cacheLanguages.size > 0) params += '&language=' + encodeURIComponent(getCacheSelectedLanguages().join(','));
 
     const resp = await fetch(API + params);
+    if (seq !== _cacheLoadSeq) return;
     const data = await resp.json();
+    if (seq !== _cacheLoadSeq) return;
 
     if (!data.ok) {
         body.innerHTML = '<div class="text-center text-danger py-5">' + escapeHtml(data.error || '加载失败') + '</div>';
@@ -293,7 +287,7 @@ async function loadCachePage(page) {
     _cacheTotal = data.total || 0;
     renderCacheGrid();
     renderCachePagination();
-    loadSearchPresets();
+    if (_presetsDirty) loadSearchPresets();
 }
 
 function renderCacheBatchBar() {
@@ -475,7 +469,7 @@ function renderCacheGrid() {
                 thumbHtml +
                 '<div class="delete-overlay"><button class="btn btn-sm btn-dark py-0 px-1" style="font-size:.7rem;line-height:1.4" onclick="event.stopPropagation();cacheDeleteItem(\'' + escapedSid + '\')" title="删除缓存"><i class="fas fa-trash-alt"></i></button></div>' +
                 // 沿用图库 F4 的页数标记：封面右下大字实底胶囊（纯标记，不可点）
-                '<span class="gallery-page-count cache-page-count" aria-label="共 ' + (g.total_pages || 0) + ' 页">' + (g.total_pages || 0) + '<small>页</small></span>' +
+                '<span class="gallery-page-count cache-page-count" role="button" tabindex="0" data-idx="' + idx + '" aria-expanded="false" aria-label="打开明细（长按展开信息，共 ' + (g.total_pages || 0) + ' 页）" title="打开明细（长按展开信息）" onpointerdown="cachePageCountDown(event,this)" onpointerup="cachePageCountUp(event,this)" onpointercancel="cachePageCountCancel(event,this)" onpointerleave="cachePageCountCancel(event,this)" oncontextmenu="return false" onclick="event.stopPropagation();event.preventDefault();" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();cachePageCountTap(this);}">' + (g.total_pages || 0) + '<small>页</small></span>' +
                 '</div>' +
                 '<div class="card-body px-2 py-1 card-info-body">' +
                 // 第 1~3 行：中文标题 + 日语标题，合占严格 3 行（主最多 2 行 / 副 1 行；无副时主占满 3 行）
@@ -503,33 +497,50 @@ function renderCacheGrid() {
 function renderCachePagination() {
     const el = document.getElementById('cache_pagination');
     if (!el) return;
-    var totalPages = Math.ceil(_cacheTotal / _cachePerPage);
-    if (totalPages <= 1) { el.innerHTML = ''; return; }
+    var totalPages = Math.max(1, Math.ceil(_cacheTotal / _cachePerPage));
+    // totalPages 只有 1 页时也保留「共 N 条」与「每页 30/60」—— 否则筛选到不足一页时整条信息消失
+    var pager = '';
+    if (totalPages > 1) {
+        pager += '<nav aria-label="Cache pagination"><ul class="pagination pagination-sm mb-0">';
+        pager += '<li class="page-item' + (_cachePage <= 1 ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage - 1) + ')">&laquo;</a></li>';
+        var start = Math.max(1, _cachePage - 2);
+        var end = Math.min(totalPages, _cachePage + 2);
+        if (start > 1) {
+            pager += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(1)">1</a></li>';
+            if (start > 2) pager += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
+        }
+        for (var i = start; i <= end; i++) {
+            pager += '<li class="page-item' + (i === _cachePage ? ' active' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + i + ')">' + i + '</a></li>';
+        }
+        if (end < totalPages) {
+            if (end < totalPages - 1) pager += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
+            pager += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + totalPages + ')">' + totalPages + '</a></li>';
+        }
+        pager += '<li class="page-item' + (_cachePage >= totalPages ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage + 1) + ')">&raquo;</a></li>';
+        pager += '</ul></nav>';
+    }
     var html = '<div class="d-flex flex-wrap align-items-center justify-content-center gap-3">';
-    html += '<nav aria-label="Cache pagination"><ul class="pagination pagination-sm mb-0">';
-    html += '<li class="page-item' + (_cachePage <= 1 ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage - 1) + ')">&laquo;</a></li>';
-    var start = Math.max(1, _cachePage - 2);
-    var end = Math.min(totalPages, _cachePage + 2);
-    if (start > 1) {
-        html += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(1)">1</a></li>';
-        if (start > 2) html += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
-    }
-    for (var i = start; i <= end; i++) {
-        html += '<li class="page-item' + (i === _cachePage ? ' active' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + i + ')">' + i + '</a></li>';
-    }
-    if (end < totalPages) {
-        if (end < totalPages - 1) html += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
-        html += '<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + totalPages + ')">' + totalPages + '</a></li>';
-    }
-    html += '<li class="page-item' + (_cachePage >= totalPages ? ' disabled' : '') + '"><a class="page-link" href="#" onclick="event.preventDefault();loadCachePage(' + (_cachePage + 1) + ')">&raquo;</a></li>';
-    html += '</ul></nav>';
+    html += pager;
     html += '<span class="text-muted small me-2">共 ' + _cacheTotal + ' 条</span>';
-    html += '<div class="input-group input-group-sm" style="width:150px"><span class="input-group-text">跳转</span>' +
+    if (totalPages > 1) {
+        html += '<div class="input-group input-group-sm" style="width:150px"><span class="input-group-text">跳转</span>' +
         '<input type="number" class="form-control" id="cache_page_jump" value="' + _cachePage + '" min="1" max="' + totalPages + '" onkeydown="if(event.key===\'Enter\')cacheJumpPage(' + totalPages + ')">' +
         '<button type="button" class="btn btn-outline-primary" onclick="cacheJumpPage(' + totalPages + ')">确定</button>' +
         '</div>';
+    }
+    html += '<div class="d-flex align-items-center gap-1 text-nowrap"><span class="text-muted small">每页</span>' +
+        '<div class="btn-group btn-group-sm" role="group" aria-label="每页显示数量">' +
+        '<button type="button" class="btn ' + (_cachePerPage === 30 ? 'btn-primary' : 'btn-outline-secondary') + '" onclick="setCachePerPage(30)">30</button>' +
+        '<button type="button" class="btn ' + (_cachePerPage === 60 ? 'btn-primary' : 'btn-outline-secondary') + '" onclick="setCachePerPage(60)">60</button>' +
+        '</div></div>';
     html += '</div>';
     el.innerHTML = html;
+}
+
+// 每页数量切换：30 与 60 都能被 2/3/5/6 列整除（4 列只有 60 整除），故两档并存
+function setCachePerPage(n) {
+    _cachePerPage = n;
+    loadCachePage(1);
 }
 
 function cacheJumpPage(totalPages) {
@@ -726,6 +737,7 @@ async function loadSearchPresets() {
     var row = document.getElementById('saved_presets_row');
     var count = document.getElementById('bookmark_count');
     if (!row) return;
+    _presetsDirty = false;
     var res = await api('list_search_presets', { params: { action: 'list_search_presets' } });
     if (!res.ok || !res.presets || res.presets.length === 0) {
         row.innerHTML = '';
@@ -792,8 +804,81 @@ function toggleCacheSelect(sid) {
 }
 
 // 点封面切换选中；点到盖板里的按钮/链接时放行（记忆教训：别用 stopPropagation 砍掉整卡入口）
+// 缓存卡页数胶囊：单击=打开详情弹窗；长按 500ms=展开/收起盖板（触屏看下载与原地址按钮）。
+// 用 pointer 事件统一鼠标与触摸；长按后抑制随后的单击；滚动导致的 pointercancel 只取消计时。
+var _pcTimer = null;
+var _pcLongPressed = false;
+var _pcEl = null;
+var _PC_LONG_MS = 500;
+
+function cachePageCountTap(el) {
+    var card = el && el.closest ? el.closest('.gallery-card') : null;
+    if (!card) return;
+    var idx = parseInt(el.dataset.idx, 10);
+    if (isNaN(idx)) return;
+    if (typeof showCacheDetail === 'function') showCacheDetail(idx);
+}
+
+function cachePageCountDown(ev, el) {
+    if (ev) {
+        ev.stopPropagation();
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    }
+    _pcEl = el;
+    _pcLongPressed = false;
+    if (_pcTimer) { clearTimeout(_pcTimer); }
+    _pcTimer = setTimeout(function () {
+        _pcTimer = null;
+        _pcLongPressed = true;
+        toggleCacheCardOpen(null, el);
+    }, _PC_LONG_MS);
+}
+
+function cachePageCountUp(ev, el) {
+    if (ev) ev.stopPropagation();
+    if (_pcTimer) { clearTimeout(_pcTimer); _pcTimer = null; }
+    if (_pcEl !== el) { _pcEl = null; return; }
+    var wasLong = _pcLongPressed;
+    _pcLongPressed = false;
+    _pcEl = null;
+    if (wasLong) return;   // 长按已处理，抑制单击
+    cachePageCountTap(el);
+}
+
+function cachePageCountCancel(ev, el) {
+    if (ev) ev.stopPropagation();
+    if (_pcTimer) { clearTimeout(_pcTimer); _pcTimer = null; }
+    if (_pcEl === el) { _pcEl = null; _pcLongPressed = false; }
+}
+
+// 缓存卡：点页数胶囊切换盖板（data-open）。触屏没有 hover，靠这个入口展开明细再点标题看详情；
+// 桌面点一下会把盖板钉住（鼠标移开不收起），再点收起。打开一张时互斥关闭其他卡。
+function toggleCacheCardOpen(ev, el) {
+    if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+    }
+    var card = el && el.closest ? el.closest('.gallery-card') : null;
+    if (!card) return;
+    var willOpen = card.getAttribute('data-open') !== 'true';
+    var cards = document.querySelectorAll('#cache_grid .gallery-card[data-open="true"]');
+    for (var i = 0; i < cards.length; i++) {
+        if (cards[i] === card) continue;
+        cards[i].removeAttribute('data-open');
+        var prevBtn = cards[i].querySelector('.cache-page-count');
+        if (prevBtn) prevBtn.setAttribute('aria-expanded', 'false');
+    }
+    if (willOpen) {
+        card.setAttribute('data-open', 'true');
+        el.setAttribute('aria-expanded', 'true');
+    } else {
+        card.removeAttribute('data-open');
+        el.setAttribute('aria-expanded', 'false');
+    }
+}
+
 function cacheCardClick(ev, sid) {
-    if (ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,label')) return;
+    if (ev && ev.target && ev.target.closest && ev.target.closest('a,button,input,label,.cache-page-count')) return;
     toggleCacheSelect(sid);
 }
 
@@ -961,33 +1046,25 @@ function showCacheDetail(idx) {
     var detailTitles = getCacheDisplayTitles(gallery);
     if (titleEl) titleEl.textContent = detailTitles.primary;
 
-    var tagsHtml = '';
-    var grouped = parseGalleryTagsForDisplay(gallery.tags_cn || gallery.tags);
-    // 过滤：如果图库本身有 category 值，不再在 tag 区重复显示 category 类 tag
-    if (grouped && gallery.category) { delete grouped['category']; }
-    if (grouped && Object.keys(grouped).length > 0) {
-        var typeLabels = { 'artist':'作者', 'parody':'原作', 'character':'角色', 'group':'社团', 'male':'男性', 'female':'女性', 'language':'语言', 'category':'分类', 'mixed':'混合', 'cosplayer':'Coser', 'other':'其他' };
-        var typeColors = { 'artist':'#e74c3c', 'male':'#3498db', 'female':'#e91e63', 'parody':'#9b59b6', 'character':'#27ae60', 'group':'#f39c12', 'language':'#0dcaf0', 'category':'#95a5a6', 'mixed':'#607d8b', 'cosplayer':'#00bcd4', 'other':'#6b7280' };
-        var order = ['parody', 'character', 'artist', 'group', 'male', 'female', 'cosplayer', 'mixed', 'language', 'category', 'other'];
-        tagsHtml = order.map(function(type) {
-            if (!grouped[type] || grouped[type].length === 0) return '';
-            var color = typeColors[type] || '#6b7280';
-            var label = typeLabels[type] || type;
-            var badges = grouped[type].map(function(tag) {
-                var display = tag.display || tag.cn || tag.raw;
-                var tooltip = tag.tooltip || display;
-                var cnArg = tag.cn || (tag.display && tag.display !== tag.raw ? tag.display : '');
-                return '<span class="badge me-1 mb-1" style="background:' + color + ';font-size:.75rem;cursor:pointer" title="' + escapeAttr(tooltip) + '" onclick="addTagToCacheSearch(\'' + escapeAttr(tag.type) + '\',\'' + escapeAttr(tag.raw) + '\',\'' + escapeAttr(cnArg) + '\')">' + escapeHtml(display) + '</span>';
-            }).join('');
-            return '<div class="mb-1"><span class="small fw-semibold me-2" style="color:' + color + ';min-width:40px;display:inline-block">' + label + ':</span>' + badges + '</div>';
-        }).filter(function(s) { return s; }).join('');
-    }
+    // 分类/语言走跨页统一的译名函数（gallery.js 里的 compactGalleryCategory/Language），
+    // 缺失时退回原文，避免图库页有依赖顺序导致这里报错
+    var compactCat = function (v) {
+        return (typeof compactGalleryCategory === 'function') ? compactGalleryCategory(v) : (v || '');
+    };
+    var compactLang = function (v) {
+        if (typeof compactGalleryLanguage === 'function') {
+            var c = compactGalleryLanguage(v);
+            return ({ '日': '日语', '中': '中文', '无字': '无字', '去字': '去字' })[c] || c;
+        }
+        return v || '';
+    };
 
+    // tags 已从列表接口剥离（占响应体积 75%），先渲染骨架，再按需拉这一条的完整字段
     bodyEl.innerHTML =
         '<div class="row g-3">' +
         '<div class="col-md-4">' +
         (gallery.thumb_url
-            ? '<div style="background:#1a1a1a;border-radius:0.375rem;display:flex;align-items:center;justify-content:center;min-height:200px"><img src="' + gallery.thumb_url + '" class="img-fluid rounded" alt="cover" style="max-width:100%;max-height:400px;object-fit:contain"></div>'
+            ? '<div style="background:#1a1a1a;border-radius:0.375rem;display:flex;align-items:center;justify-content:center;min-height:200px"><img src="' + escapeAttr(gallery.thumb_url) + '" class="img-fluid rounded" alt="cover" style="max-width:100%;max-height:400px;object-fit:contain"></div>'
             : '<div style="aspect-ratio:3/4;background:#f0f0f0;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:3rem"><i class="far fa-image"></i></div>') +
         '</div>' +
         '<div class="col-md-8">' +
@@ -996,13 +1073,13 @@ function showCacheDetail(idx) {
         (detailTitles.secondary ? '<tr><td class="text-muted">原标题</td><td><small class="text-muted">' + escapeHtml(detailTitles.secondary) + '</small></td></tr>' : '') +
         (gallery.artist ? '<tr><td class="text-muted">作者</td><td>' + escapeHtml(gallery.artist) + '</td></tr>' : '') +
         (gallery.group_name ? '<tr><td class="text-muted">社团</td><td>' + escapeHtml(gallery.group_name) + '</td></tr>' : '') +
-                '<tr><td class="text-muted">分类</td><td><span class="badge" style="background:' + catColor + '">' + escapeHtml(gallery.category || '') + '</span></td></tr>' +
-        (lang ? '<tr><td class="text-muted">语言</td><td><span style="color:' + langColorVal + '">' + escapeHtml(lang) + '</span></td></tr>' : '') +
+        '<tr><td class="text-muted">分类</td><td><span class="cache-tag-badge cache-tag-static" style="--tag-c:' + catColor + '">' + escapeHtml(compactCat(gallery.category)) + '</span></td></tr>' +
+        (lang ? '<tr><td class="text-muted">语言</td><td><span class="cache-tag-badge cache-tag-static" style="--tag-c:' + langColorVal + '">' + escapeHtml(compactLang(lang)) + '</span><small class="text-muted ms-2">' + escapeHtml(lang) + '</small></td></tr>' : '') +
         '<tr><td class="text-muted">页数</td><td>' + (gallery.total_pages || 0) + 'p</td></tr>' +
         (gallery.uploaded_at ? '<tr><td class="text-muted">上传日期</td><td>' + escapeHtml(gallery.uploaded_at) + '</td></tr>' : '') +
         '<tr><td class="text-muted">下载状态</td><td>' + (gallery.is_local ? '<span class="text-success"><i class="fas fa-check me-1"></i>已下载</span>' : '<span class="text-muted">未下载</span>') + '</td></tr>' +
         '</table>' +
-        (tagsHtml ? '<div class="mt-2 pt-2 border-top">' + tagsHtml + '</div>' : '') +
+        '<div class="mt-2 pt-2 border-top" id="cache_detail_tags"><span class="text-muted small"><i class="fas fa-spinner fa-spin me-1"></i>标签加载中…</span></div>' +
         '</div>' +
         '</div>';
 
@@ -1011,6 +1088,54 @@ function showCacheDetail(idx) {
         var modal = bootstrap.Modal.getOrCreateInstance(modalEl);
         modal.show();
     }
+
+    // 按需取 tags/tags_cn（也用返回值校正 is_local，列表里的标记可能是几分钟前的）
+    var reqSid = gallery.source_id;
+    fetch(API + '?action=cache_detail&source=' + encodeURIComponent(gallery.source || 'exhentai') +
+          '&source_id=' + encodeURIComponent(reqSid))
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+            var box = document.getElementById('cache_detail_tags');
+            if (!box) return;                       // 弹窗已关或已切换
+            var g2 = (res && res.ok && res.gallery) || null;
+            if (!g2) {
+                box.innerHTML = '<span class="text-danger small">标签加载失败' +
+                    (res && res.error ? '：' + escapeHtml(res.error) : '') + '</span>';
+                return;
+            }
+            if (g2.is_local !== undefined && g2.is_local !== gallery.is_local) {
+                gallery.is_local = g2.is_local;
+                if (typeof updateCacheCardState === 'function') updateCacheCardState(reqSid);
+            }
+            var grouped = parseGalleryTagsForDisplay(g2.tags_cn || g2.tags);
+            if (grouped && g2.category) { delete grouped['category']; }
+            if (!grouped || Object.keys(grouped).length === 0) {
+                box.innerHTML = '<span class="text-muted small">无标签</span>';
+                return;
+            }
+            var typeLabels = { 'artist':'作者', 'parody':'原作', 'character':'角色', 'group':'社团', 'male':'男性', 'female':'女性', 'language':'语言', 'category':'分类', 'mixed':'混合', 'cosplayer':'Coser', 'other':'其他' };
+            var typeColors = { 'artist':'#e74c3c', 'male':'#3498db', 'female':'#e91e63', 'parody':'#9b59b6', 'character':'#27ae60', 'group':'#f39c12', 'language':'#0dcaf0', 'category':'#95a5a6', 'mixed':'#607d8b', 'cosplayer':'#00bcd4', 'other':'#6b7280' };
+            var order = ['parody', 'character', 'artist', 'group', 'male', 'female', 'cosplayer', 'mixed', 'language', 'category', 'other'];
+            // 每类一行，行内 flex 换行：行高由 badge 自身高度决定。
+            // 原来用 inline + 父级 line-height 19.5px，badge 实际 23px，每行少算 3.5px，多行累积成垂直重叠。
+            box.className = 'cache-tag-list';
+            box.innerHTML = order.map(function (type) {
+                if (!grouped[type] || grouped[type].length === 0) return '';
+                var color = typeColors[type] || '#6b7280';
+                var label = typeLabels[type] || type;
+                var badges = grouped[type].map(function (tag) {
+                    var display = tag.display || tag.cn || tag.raw;
+                    var tooltip = tag.tooltip || display;
+                    var cnArg = tag.cn || (tag.display && tag.display !== tag.raw ? tag.display : '');
+                    return '<span class="cache-tag-badge" style="--tag-c:' + color + '" title="' + escapeAttr(tooltip) + '" onclick="addTagToCacheSearch(\'' + escapeAttr(tag.type) + '\',\'' + escapeAttr(tag.raw) + '\',\'' + escapeAttr(cnArg) + '\')">' + escapeHtml(display) + '</span>';
+                }).join('');
+                return '<div class="cache-tag-row"><span class="cache-tag-type" style="--tag-c:' + color + '">' + label + ':</span>' + badges + '</div>';
+            }).filter(function (s) { return s; }).join('');
+        })
+        .catch(function (e) {
+            var box = document.getElementById('cache_detail_tags');
+            if (box) box.innerHTML = '<span class="text-danger small">标签加载失败：' + escapeHtml(e.message || String(e)) + '</span>';
+        });
 }
 
 async function pollVerifyStatus() {

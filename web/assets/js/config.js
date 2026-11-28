@@ -1,15 +1,39 @@
 // ─── Cookies ───
+// 2026-11-27：get_config 不再回明文 cookie，只回 '__SET__' 掩码。
+// 显示为占位提示，保存时把掩码原样送回，由 api.php 的 restore_masked_secrets() 还原真值。
+function _applySecretField(id, val) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (val === '__SET__') {
+        el.value = '';
+        el.placeholder = '已保存，留空表示不修改';
+        el.dataset.secretSet = '1';
+    } else {
+        el.value = val || '';
+        el.placeholder = '';
+        delete el.dataset.secretSet;
+    }
+}
+
+function _readSecretField(id) {
+    const el = document.getElementById(id);
+    if (!el) return '';
+    const v = el.value.trim();
+    if (v !== '') return v;
+    return el.dataset.secretSet === '1' ? '__SET__' : '';
+}
+
 async function loadCookies() {
     const data = await api('get_config');
     if (!data.config || !data.config.cookies) return;
     const c = data.config.cookies;
     if (c.nhentai) {
-        document.getElementById('cookie_nh_cf_clearance').value = c.nhentai.cf_clearance || '';
+        _applySecretField('cookie_nh_cf_clearance', c.nhentai.cf_clearance);
     }
     if (c.exhentai) {
-        document.getElementById('cookie_ex_ipb_member_id').value = c.exhentai.ipb_member_id || '';
-        document.getElementById('cookie_ex_ipb_pass_hash').value = c.exhentai.ipb_pass_hash || '';
-        document.getElementById('cookie_ex_cf_clearance').value = c.exhentai.cf_clearance || '';
+        _applySecretField('cookie_ex_ipb_member_id', c.exhentai.ipb_member_id);
+        _applySecretField('cookie_ex_ipb_pass_hash', c.exhentai.ipb_pass_hash);
+        _applySecretField('cookie_ex_cf_clearance', c.exhentai.cf_clearance);
     }
 }
 
@@ -18,14 +42,14 @@ async function saveCookies() {
     const cfg = data.config || {};
     if (!cfg.cookies) cfg.cookies = { nhentai: {}, exhentai: {} };
     cfg.cookies.nhentai = {
-        cf_clearance: document.getElementById('cookie_nh_cf_clearance').value,
+        cf_clearance: _readSecretField('cookie_nh_cf_clearance'),
     };
     cfg.cookies.exhentai = {
-        ipb_member_id: document.getElementById('cookie_ex_ipb_member_id').value,
-        ipb_pass_hash: document.getElementById('cookie_ex_ipb_pass_hash').value,
+        ipb_member_id: _readSecretField('cookie_ex_ipb_member_id'),
+        ipb_pass_hash: _readSecretField('cookie_ex_ipb_pass_hash'),
+        // exhentai 的 cf_clearance 是可选项：没填过就保持空，避免把空值当"已设置"写进去
+        cf_clearance: _readSecretField('cookie_ex_cf_clearance'),
     };
-    const cf = document.getElementById('cookie_ex_cf_clearance').value;
-    if (cf) cfg.cookies.exhentai.cf_clearance = cf;
     const res = await api('save_config', { body: cfg });
     if (res.ok) showToast('Cookie 已保存', 'success');
     else showToast('保存失败: ' + (res.error || ''), 'danger');

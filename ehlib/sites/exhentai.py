@@ -3,7 +3,7 @@ import httpx
 from asyncio import sleep, to_thread
 from math import ceil
 from pathlib import Path
-from urllib.parse import urljoin, urlencode
+from urllib.parse import urljoin, urlencode, unquote
 
 from bs4 import BeautifulSoup
 
@@ -12,7 +12,7 @@ from ehlib.core.session_manager import SessionManager
 from ehlib.models.schemas import Gallery, Tag
 from ehlib.sites.base import SiteBase
 from ehlib.translate.tag_translator import TagTranslator
-from ehlib.utils.helpers import extract_tag_match_keys_from_href, parse_exhentai_url
+from ehlib.utils.helpers import extract_tag_match_keys_from_href, parse_exhentai_url, thumb_db_path
 from ehlib.utils.image_compression import ImageCompressor
 from ehlib.utils.logger import get_logger
 
@@ -23,6 +23,55 @@ _translator_loaded = False
 
 EXHENTAI_BASE = "https://exhentai.org"
 EHENTAI_BASE = "https://e-hentai.org"
+
+
+def parse_watched_tags(html: str) -> list[dict]:
+    """解析 https://exhentai.org/mytags 里的用户标签标记（Watched / Hidden）。
+
+    返回：[{"ns": "artist", "key": "yaminabe", "watched": True, "hidden": False, "raw": "artist:yaminabe"}]
+    只返回打了 Watched 或 Hidden 标记的标签；结构变了解析不到时返回空列表（不抛错）。
+    """
+    try:
+        soup = BeautifulSoup(html or "", "html.parser")
+    except Exception:
+        return []
+    out: list[dict] = []
+    for block in soup.select('div[id^="usertag_"]'):
+        tid = str(block.get("id") or "").replace("usertag_", "").strip()
+        if not tid.isdigit() or tid == "0":
+            continue  # usertag_0 是「新增标签」模板块
+        raw = ""
+        preview = block.select_one("div[id^='tagpreview_']")
+        if preview is not None:
+            raw = str(preview.get("title") or preview.get_text(strip=True) or "").strip()
+        if not raw:
+            link = block.select_one("a[href*='/tag/']")
+            if link is not None:
+                href = str(link.get("href") or "")
+                marker = "/tag/"
+                if marker in href:
+                    raw = unquote(href.split(marker, 1)[1]).replace("+", " ").strip()
+        if ":" not in raw:
+            continue
+        ns, key = raw.split(":", 1)
+        ns = ns.strip().lower()
+        key = key.strip()
+        if not ns or not key:
+            continue
+        watch_el = block.select_one("input[id='tagwatch_%s']" % tid)
+        hide_el = block.select_one("input[id='taghide_%s']" % tid)
+        is_watched = bool(watch_el is not None and watch_el.has_attr("checked"))
+        is_hidden = bool(hide_el is not None and hide_el.has_attr("checked"))
+        if not (is_watched or is_hidden):
+            continue
+        out.append({
+            "ns": ns,
+            "key": key,
+            "watched": is_watched,
+            "hidden": is_hidden,
+            "raw": raw,
+        })
+    return out
 
 
 class ExhentaiSite(SiteBase):
@@ -80,14 +129,14 @@ class ExhentaiSite(SiteBase):
             gallery.request_stats["gallery_page_requests"] += self._gallery_page_count(total_pages) - 1
         return gallery
 
-    async def fetch_metadata_and_thumb(self, source_id: str, thumbs_dir: str, cover_url: str = "") -> tuple[str, str, str, str, str, str, str, str, str]:
+    async def fetch_metadata_and_thumb(self, source_id: str, thumbs_dir: str, cover_url: str = "", download_thumb: bool = True) -> tuple[str, str, str, str, str, str, str, str, str, str]:
         gid, token = self._parse_gid_token(source_id)
         url = f"{EXHENTAI_BASE}/g/{gid}/{token}/"
         response = await self._session.fetch(self.name, url)
         if self._session.is_cloudflare_blocked(response):
             raise RuntimeError("Cloudflare blocked")
         if response.status_code == 404:
-            return ("", "", "", "", "", "", "", "", "")
+            return ("",) * 10
         response.raise_for_status()
         gallery = self._parse_html(response.text, source_id)
         artist = gallery.artist or ""
@@ -106,7 +155,15 @@ class ExhentaiSite(SiteBase):
         thumb_path = ""
         if gallery.cover_url:
             cover_url = gallery.cover_url
-        if cover_url:
+        if download_thumb:
+            thumb_path = await self.fetch_thumb_only(source_id, thumbs_dir, cover_url)
+        return artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json
+
+    async def fetch_thumb_only(self, source_id: str, thumbs_dir: str, cover_url: str) -> str:
+        """只下载封面并保存为缩略图，返回库内路径；任何失败返回空串且不抛异常。"""
+        if not cover_url:
+            return ""
+        try:
             safe = source_id.replace("/", "_").replace("\\", "_")
             ext = cover_url.rsplit(".", 1)[-1].split("?")[0] if "." in cover_url else "jpg"
             dest = Path(thumbs_dir) / f"{safe}.{ext}"
@@ -114,8 +171,10 @@ class ExhentaiSite(SiteBase):
             resp = await client.get(cover_url)
             resp.raise_for_status()
             saved_path = await to_thread(self._image_compressor.save_page_bytes, resp.content, dest)
-            thumb_path = str(saved_path.resolve())
-        return artist, thumb_path, uploaded_at, category, cover_url, language, title_jp, group_name, tags_json, tags_cn_json
+            return thumb_db_path(saved_path)
+        except Exception as e:
+            print(f"    Thumb download failed for {source_id}: {e}")
+            return ""
 
     async def verify_gallery(self, source_id: str, thumbs_dir: str, old_cover_url: str = "", old_thumb_path: str = "") -> dict:
         """校对单个画廊：获取最新数据并下载封面，返回新旧数据对比"""
@@ -159,15 +218,15 @@ class ExhentaiSite(SiteBase):
             dest = Path(thumbs_dir) / f"{safe}.{ext}"
             current_thumb = Path(old_thumb_path) if old_thumb_path else None
             if cover_url == old_cover_url and current_thumb and current_thumb.is_file():
-                thumb_path = str(current_thumb.resolve())
+                thumb_path = thumb_db_path(current_thumb)
             elif cover_url == old_cover_url and dest.is_file():
-                thumb_path = str(dest.resolve())
+                thumb_path = thumb_db_path(dest)
             else:
                 client = await self._session.get_client(self.name)
                 resp = await client.get(cover_url)
                 resp.raise_for_status()
                 saved_path = await to_thread(self._image_compressor.save_page_bytes, resp.content, dest)
-                thumb_path = str(saved_path.resolve())
+                thumb_path = thumb_db_path(saved_path)
 
         new["cover_url"] = cover_url
         new["thumb_path"] = thumb_path
@@ -667,9 +726,12 @@ class ExhentaiSite(SiteBase):
                                 language_candidates.append(tag_name)
                         break
 
-        # prefer specific language over "translated"
+        # prefer 真实语言 over「处理方式」类标记。
+        # translated = 被翻译；rewrite = 改写/重制版 —— 两者都不是语言，
+        # 混进 language 会让 lang_filter 拿错值（实例：lang=rewrite，实际是 thai）
         if language_candidates:
-            specific = [l for l in language_candidates if l.lower() != "translated"]
+            _NON_LANG = ("translated", "rewrite")
+            specific = [l for l in language_candidates if l.lower() not in _NON_LANG]
             language = (specific[0] if specific else language_candidates[0]).lower()
 
         category_elem = soup.select_one("#gdc")
@@ -822,53 +884,76 @@ class ExhentaiSite(SiteBase):
         self,
         favcat: int,
         page: int = 0,
-    ) -> tuple[list[dict], int]:
-        """抓取收藏夹单页列表。返回 (items, max_page_index)。
-        max_page_index 是 0-based 最大页码（=总页数-1）。
+        next_cursor: str = "",
+    ) -> tuple[list[dict], str, int]:
+        """抓取收藏夹一页。返回 (items, next_cursor, total_in_favcat)。
+
+        exhentai 收藏夹分页用的是游标 `next=<gid>`，传 `page=N` 会被服务端忽略、
+        每次回同一页 50 条——所以翻页必须把上一页给出的 next 游标带回来；
+        next_cursor 为空字符串表示已经到底。
+        total_in_favcat 取自顶部收藏夹 tab 上的计数（拿不到时 -1），
+        用来识别「收藏夹比 50 条多、但只抓到第一页」这种漏抓。
         """
         import re
-        if page < 0:
-            page = 0
-        params = {}
+        params: dict[str, str] = {}
         if favcat is not None and 0 <= favcat <= 9:
             params["favcat"] = str(favcat)
-        if page > 0:
+        cursor = str(next_cursor or "").strip()
+        if cursor:
+            params["next"] = cursor
+        elif page and page > 0:
+            # 兼容旧调用：page 对 exhentai 无效，但保留以免调用方写完才发现
             params["page"] = str(page)
         url = f"{EXHENTAI_BASE}/favorites.php"
         resp = await self._session.fetch(self.name, url, params=params)
         if self._session.is_cloudflare_blocked(resp):
             raise RuntimeError("Cloudflare blocked favorites page. Refresh cookies or try browser mode.")
         if resp.status_code == 404:
-            return [], 0
+            return [], "", -1
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         items = self._parse_favorites_page(soup)
-        max_page = page
-        import re
-        # 先查常见精确父节点（快），查不到再 fallback 扫整页所有带 page= 的 a（防改版）
-        ptt_candidates = list(
-            soup.select(
-                "div.ido a[href], div.ptt a[href], table.ptt a[href], "
-                "div.ptb a[href], table.ptb a[href], div.pagination a[href], "
-                "div.pager a[href]"
-            )
-        )
-        if not ptt_candidates:
-            ptt_candidates = list(soup.find_all("a", href=True))
-        for a in ptt_candidates:
-            href = a.get("href", "")
-            if not href or "favorites.php" not in href and "/favorites.php" not in href:
-                # 允许相对 href："?favcat=0&page=2" 这种不带 host 的
-                if "page=" not in href:
-                    continue
-            m = re.search(r"[?&]page=(\d+)", href)
+
+        next_out = ""
+        if items:
+            html = resp.text or ""
+            m = re.search(r"favorites\.php\?[^\"'\s>]*next=(\d+)", html)
             if m:
-                p = int(m.group(1))
-                if p > max_page:
-                    max_page = p
-        if not items:
-            max_page = page
-        return items, max_page
+                next_out = m.group(1)
+
+        total = -1
+        try:
+            for fp in soup.select("div.fp, div.fps"):
+                onclick = str(fp.get("onclick") or "")
+                mm = re.search(r"favcat=(\d+)", onclick)
+                if not mm or int(mm.group(1)) != int(favcat or 0):
+                    continue
+                # div.fp 的文本形如「177Favorites 7」—— 后面的数字是槽位号，不是数量。
+                # 旧实现 re.sub 去掉所有非数字 → 拼成 "1777"（10 倍），进度条与计划页数全错。
+                # 只取开头那段连续数字。
+                text = fp.get_text(strip=True)
+                mt = re.match(r"\s*(\d+)", text)
+                if mt:
+                    total = int(mt.group(1))
+                break
+        except Exception:
+            total = -1
+        return items, next_out, total
+
+    async def fetch_watched_tags(self) -> list[dict]:
+        """抓 https://exhentai.org/mytags，返回打了 Watched/Hidden 标记的用户标签。
+
+        关注（Watched）的 artist 标签是自动爬取对象的第二个来源：
+        收藏夹里没有这个作者的作品时，靠 watch 也能把它纳入定期刷新。
+        """
+        url = f"{EXHENTAI_BASE}/mytags"
+        resp = await self._session.fetch(self.name, url)
+        if self._session.is_cloudflare_blocked(resp):
+            raise RuntimeError("Cloudflare blocked the mytags page. Refresh cookies or try browser mode.")
+        if resp.status_code == 404:
+            return []
+        resp.raise_for_status()
+        return parse_watched_tags(resp.text)
 
     def _parse_favorites_page(self, soup: BeautifulSoup) -> list[dict]:
         """解析 favorites.php 单页结构，只提取列表层能拿到的字段。
