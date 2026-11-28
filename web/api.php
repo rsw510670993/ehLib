@@ -1,8 +1,61 @@
 <?php
+// 生产口径：错误只进 error_log，不进响应体 —— warning/fatal 混进 JSON 会让前端 JSON.parse 直接失败
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+
 header('Content-Type: application/json; charset=utf-8');
-header('Access-Control-Allow-Origin: *');
+header('X-Content-Type-Options: nosniff');
+// 2026-11-27：移除 `Access-Control-Allow-Origin: *`。它让任意公网页面都能 fetch 本站 api 并读取响应体，
+// 配上 get_config 返回明文 cookie，等于给所有网页开了一条凭据读取通道。本站与前端同源，不需要 CORS 头。
+
+// 数组参数一律拒绝：交给 PHP 类型系统会抛 TypeError（explode/trim 等），而 TypeError 不被 catch (Exception) 捕获，
+// 结果是一条非 JSON 的 Fatal 响应 + HTTP 200，前端拿到空数据却不知道原因
+foreach (['_GET', '_POST'] as $__bagName) {
+    $__bag = $GLOBALS[$__bagName];
+    if (!is_array($__bag)) continue;
+    foreach ($__bag as $__k => $__v) {
+        if (is_array($__v)) {
+            // 用 200 + ok:false 而不是 400：nginx 会用自定义错误页替换 4xx 的响应体，前端就拿不到原因了
+            echo json_encode(['ok' => false, 'error' => '参数必须是标量: ' . $__k], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+    }
+}
+unset($__bagName, $__bag, $__k, $__v);
 
 $action = $_POST['action'] ?? $_GET['action'] ?? '';
+
+// ── 写操作门禁（2026-11-27）──────────────────────────────────────────────
+// 原先 67 个 action 全部可 GET 触发：任意外部页面写一个 <img src="...?action=delete_gallery&...">
+// 就能让浏览器替他执行删除。前端所有写类调用本来就走 POST（core.js 的 api() 在有 form/body 时 method=POST），
+// 所以这里禁 GET 是零前端改动的。
+$__readOnly = false;
+foreach (['cache_', 'get_', 'list_', 'serve_'] as $__p) {
+    if (strncmp($action, $__p, strlen($__p)) === 0) { $__readOnly = true; break; }
+}
+if (!$__readOnly && in_array($action, [
+    'crawl_history', 'crawl_queue', 'crawl_worker_runtime_status', 'retry_status',
+    'verify_status', 'export', 'translate_tag', 'parse_cookie_string',
+], true)) {
+    $__readOnly = true;
+}
+if (!$__readOnly && $action !== '' && ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    echo json_encode(['ok' => false, 'error' => '写操作必须使用 POST: ' . $action], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+// 跨站请求：浏览器带 Origin 时必须与本站 Host 同源。内网可能用 IP / 主机名 / 反代域名访问，所以只比 host 部分。
+$__origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+if ($__origin !== '') {
+    $__oHost = strtolower((string)parse_url($__origin, PHP_URL_HOST));
+    $__sHost = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
+    if ($__oHost !== '' && $__oHost !== $__sHost) {
+        echo json_encode(['ok' => false, 'error' => '跨站请求被拒绝'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+}
+unset($__readOnly, $__p, $__origin, $__oHost, $__sHost);
+
 $root = realpath(__DIR__ . '/..');
 if (DIRECTORY_SEPARATOR === '\\') {
     $venv_python = $root . '/venv/Scripts/python.exe';
@@ -19,6 +72,36 @@ function json_exit($data, $ok = true) {
 
 function error_exit($msg) {
     json_exit(['error' => $msg], false);
+}
+
+// ─── 列表 total 缓存 ───
+// COUNT(*) 实测占 cache_search 单次耗时 50–62%（54–70ms），而 search_cache 只在爬取/删除/黑名单变更时变动。
+// 按「WHERE 条件指纹」缓存 300 秒，变更时调 _total_cache_purge() 主动清空。
+function _total_cache_dir($root) {
+    $d = $root . '/data/cache_total';
+    if (!is_dir($d)) { @mkdir($d, 0777, true); }
+    return $d;
+}
+function _total_cache_get($root, $key) {
+    $f = _total_cache_dir($root) . '/' . $key . '.json';
+    if (!is_file($f)) return null;
+    $raw = @file_get_contents($f);
+    if ($raw === false || $raw === '') return null;
+    $j = json_decode($raw, true);
+    if (!is_array($j) || !isset($j['total'], $j['ts'])) return null;
+    if (time() - (int)$j['ts'] > 300) return null;
+    return (int)$j['total'];
+}
+function _total_cache_set($root, $key, $total) {
+    $f = _total_cache_dir($root) . '/' . $key . '.json';
+    @file_put_contents($f, json_encode(['total' => (int)$total, 'ts' => time()]), LOCK_EX);
+}
+function _total_cache_purge($root) {
+    $d = $root . '/data/cache_total';
+    if (!is_dir($d)) return 0;
+    $n = 0;
+    foreach ((array)@glob($d . '/*.json') as $f) { if (@unlink($f)) $n++; }
+    return $n;
 }
 
 // ─── Word-boundary match helpers v6 (bounded per-token/per-field PCRE patterns) ───
@@ -204,6 +287,16 @@ function resolve_download_path() {
     return normalize_path($root . DIRECTORY_SEPARATOR . $download_path);
 }
 
+/**
+ * 沙箱根（2026-11-27 硬化）：删除类操作的可写边界**不**跟随 config['download']['path']。
+ * 那条配置项可被未鉴权的 save_config 改写，把它设成 "/" 就等于把任意目录交给 delete_dir_recursive。
+ * 这里固定为 <项目根>/downloads：宁可拒绝越界路径（少删），也不让一个配置项变成任意目录删除的开关。
+ */
+function download_sandbox_root() {
+    global $root;
+    return normalize_path($root . DIRECTORY_SEPARATOR . 'downloads');
+}
+
 function resolve_compress_work_path() {
     global $root;
     // Keep this in sync with ehlib.cmd_compress's default work root.
@@ -226,6 +319,11 @@ function resolve_compress_info_work_dir($work_dir) {
 function is_path_within($child, $parent) {
     $child = rtrim(strtolower(normalize_path($child)), DIRECTORY_SEPARATOR);
     $parent = rtrim(strtolower(normalize_path($parent)), DIRECTORY_SEPARATOR);
+    // 2026-11-27 边界加固：根目录 normalize 后 rtrim 成空串，空串拼分隔符得 "/"，
+    // 于是 substr($child, 0, 1) === "/" 对任何绝对路径都成立 —— 恒真。而 config['download']['path']
+    // 可被未鉴权的 save_config 改成 "/"。根不足两级、或是盘符根（C:）一律判否。
+    if (strlen($parent) < 2) return false;
+    if (preg_match('/^[a-z]:$/', $parent)) return false;
     $parent_with_sep = $parent . DIRECTORY_SEPARATOR;
     return $child === $parent || substr($child, 0, strlen($parent_with_sep)) === $parent_with_sep;
 }
@@ -824,7 +922,7 @@ function _t_db_ready() {
     try {
         $pdo = _pdo();
         $ready = ($pdo->query("SELECT 1 FROM tag_translation LIMIT 1")->fetchColumn() !== false);
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         $ready = false;
     }
     return $ready;
@@ -866,7 +964,7 @@ function _t_lookup_db($ns, $name) {
             $v = $stmt->fetchColumn();
             if ($v !== false && $v !== null && $v !== '') return $memo[$memo_key] = (string)$v;
         }
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         return $memo[$memo_key] = null;
     }
     return $memo[$memo_key] = null;
@@ -1036,6 +1134,29 @@ function read_config() {
     return $config;
 }
 
+/**
+ * 还原 get_config 脱敏后的 cookie 掩码（2026-11-27）。
+ * - 收到的值 === '__SET__' → 用磁盘上的原值；磁盘上也没有该键则整条丢弃（避免把字面量写进 config）
+ * - 收到空串 → 视为「清空该字段」（用户明确删除）
+ */
+function restore_masked_secrets($data) {
+    if (!is_array($data) || !isset($data['cookies']) || !is_array($data['cookies'])) return $data;
+    $current = read_config();
+    $curCookies = (isset($current['cookies']) && is_array($current['cookies'])) ? $current['cookies'] : [];
+    foreach ($data['cookies'] as $site => $kv) {
+        if (!is_array($kv)) continue;
+        foreach ($kv as $k => $v) {
+            if ($v !== '__SET__') continue;
+            if (isset($curCookies[$site][$k]) && $curCookies[$site][$k] !== '') {
+                $data['cookies'][$site][$k] = $curCookies[$site][$k];
+            } else {
+                unset($data['cookies'][$site][$k]);
+            }
+        }
+    }
+    return $data;
+}
+
 function write_config($data) {
     global $root;
     $path = $root . '/config.yaml';
@@ -1127,7 +1248,7 @@ function _bl_like_conditions($bl_rows) {
 function _ensure_blacklist_hits($pdo, $bl_rows) {
     $fp = md5(json_encode($bl_rows));
     $meta = [];
-    try { $meta = $pdo->query("SELECT k, v FROM blacklist_hits_meta")->fetchAll(PDO::FETCH_KEY_PAIR); } catch (Exception $e) { $meta = []; }
+    try { $meta = $pdo->query("SELECT k, v FROM blacklist_hits_meta")->fetchAll(PDO::FETCH_KEY_PAIR); } catch (Throwable $e) { $meta = []; }
     $cache_count = (int)$pdo->query("SELECT COUNT(*) FROM search_cache")->fetchColumn();
     $prev_count = isset($meta['cache_count']) ? (int)$meta['cache_count'] : -999999;
     // 规则变了 → 重建；新增/删除的缓存行超过阈值 → 重建（阈值避免爬取过程中每个请求都重建）
@@ -1149,7 +1270,7 @@ function _ensure_blacklist_hits($pdo, $bl_rows) {
         $up->execute(['hits', (string)$hits]);
         $up->execute(['built_at', date('c')]);
         $pdo->commit();
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         $pdo->rollBack();
     }
     return $fp;
@@ -1287,17 +1408,35 @@ try {
                     'sample_dup_groups' => $dup_list,
                     'note' => '下次 GET cache_search 时将自动触发 SCHEMA v2 去重迁移（DELETE 重复 (src,sid)+UNIQUE 索引），本接口只读当前状态不执行任何修改。'
                 ]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'get_config':
             $config = read_config();
+            // 2026-11-27：cookie 脱敏。本 action 无鉴权，原先直接回明文凭据 ——
+            // 即便 Web 根封住了，任意内网主机一次 GET 就能拿走 exhentai/nhentai 的登录凭据。
+            // 有值的字段统一回 __SET__，前端显示为「已保存 / 留空不变」，save_config 时由
+            // restore_masked_secrets() 还原为磁盘上的真值。
+            if (isset($config['cookies']) && is_array($config['cookies'])) {
+                foreach ($config['cookies'] as $__site => $__kv) {
+                    if (!is_array($__kv)) continue;
+                    foreach ($__kv as $__k => $__v) {
+                        // 任何非空标量都脱敏（ipb_member_id 在 config 里是数字，不能只判 is_string）
+                        if ($__v !== '' && $__v !== null && is_scalar($__v)) {
+                            $config['cookies'][$__site][$__k] = '__SET__';
+                        }
+                    }
+                }
+                unset($__site, $__kv, $__k, $__v);
+            }
             json_exit(['config' => $config]);
             break;
 
         case 'save_config':
             $data = json_decode(file_get_contents('php://input'), true);
             if (!$data) error_exit('Invalid JSON body');
+            // get_config 回的是 __SET__ 掩码，这里换回磁盘上的真值（2026-11-27）
+            $data = restore_masked_secrets($data);
             write_config($data);
             json_exit(['message' => 'Configuration saved']);
             break;
@@ -1450,7 +1589,7 @@ try {
                     ];
                 }
                 json_exit(['galleries' => $galleries, 'total' => $total, 'page' => $page, 'per_page' => $per_page]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1512,7 +1651,7 @@ try {
                     $gallery['tags'] = $translated_rows;
                 }
                 json_exit(['gallery' => $gallery]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1541,8 +1680,9 @@ try {
                 $stmt = $pdo->prepare('DELETE FROM search_cache WHERE source=? AND source_id=?');
                 $stmt->execute([$source, $source_id]);
                 $deleted = $stmt->rowCount();
+                _total_cache_purge($root);
                 json_exit(['message' => 'Deleted ' . $deleted . ' cache record(s)']);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1564,8 +1704,9 @@ try {
                     $stmt->execute([$source, $sid]);
                     $count += $stmt->rowCount();
                 }
+                _total_cache_purge($root);
                 json_exit(['message' => 'Deleted ' . $count . ' records', 'deleted' => $count]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1574,6 +1715,12 @@ try {
             $source = $_POST['source'] ?? $_GET['source'] ?? '';
             $source_id = $_POST['source_id'] ?? $_GET['source_id'] ?? '';
             if (!$source || !$source_id) error_exit('source and source_id required');
+            // 2026-11-27：这两个值直接参与路径拼接（$download_base/$source/$source_id），
+            // 必须限定为单段目录名：首字符不能是点（挡掉 "." / ".." / 隐藏名），后续仅允许安全字符。
+            if (!preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.\-]*$/', $source)
+                || !preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.\-]*$/', $source_id)) {
+                error_exit('source / source_id 含非法字符');
+            }
             $db_path = $root . '/data/ehlib.db';
             if (!is_file($db_path)) error_exit('Database not found');
             try {
@@ -1585,7 +1732,8 @@ try {
                 $gallery = $stmt->fetch();
                 if (!$gallery) error_exit('Gallery not found');
 
-                $download_base = resolve_download_path();
+                // 2026-11-27：沙箱边界固定为 <项目根>/downloads，不再跟随可被改写的 config['download']['path']
+                $download_base = download_sandbox_root();
                 $local_path = trim((string)($gallery['local_path'] ?? ''));
                 $target_dir = '';
                 if ($local_path !== '') {
@@ -1625,7 +1773,7 @@ try {
                         'title' => $gallery['title'] ?? '',
                     ],
                 ]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1727,7 +1875,7 @@ try {
                     'total_pages' => $total_pages,
                     'images' => $images,
                 ]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1764,7 +1912,7 @@ try {
                 header('Cache-Control: max-age=86400');
                 readfile($rp);
                 exit;
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -1807,7 +1955,7 @@ try {
                 header('Cache-Control: max-age=86400');
                 readfile($rp);
                 exit;
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -2066,7 +2214,7 @@ try {
                 // ————— 加载 tag_blacklist：(type, value) 命中任意即被排除（通过物化表 blacklist_hits 在 SQL 层 NOT EXISTS 排除）
                 try {
                     $bl_rows = $pdo->query("SELECT DISTINCT tag_type, tag_value FROM tag_blacklist")->fetchAll();
-                } catch (Exception $e) {
+                } catch (Throwable $e) {
                     $pdo->exec("CREATE TABLE IF NOT EXISTS tag_blacklist (id INTEGER PRIMARY KEY AUTOINCREMENT, tag_type TEXT NOT NULL DEFAULT '', tag_value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '', UNIQUE(tag_type, tag_value))");
                     $bl_rows = [];
                 }
@@ -2118,9 +2266,11 @@ try {
                 // ————— 目标语种白名单（2026-11-22 用户定：方针 2「默认排除」）—————
                 // english / spanish / korean / thai 等其他语种不在下载范围内：数据保留在库里，
                 // 但不进列表（77 条，约占 0.4%）；语言为空的记录照常保留。
+                // 用 COALESCE 单列 IN 而不是 OR 链：OR 会让 SQLite 走 MULTI-INDEX OR，ORDER BY 无法命中
+                // idx_sc_order 索引（实测 @offset0 21.5ms → 0.2ms，@offset9000 101ms → 27ms）。两处必须成对。
                 $target_langs = ['japanese', 'chinese', 'speechless', 'text cleaned'];
-                $where .= ' AND (sc.language IS NULL OR sc.language = \'\' OR sc.language IN ('
-                    . implode(',', array_fill(0, count($target_langs), '?')) . '))';
+                $where .= ' AND COALESCE(sc.language, \'\') IN (\'\', '
+                    . implode(',', array_fill(0, count($target_langs), '?')) . ')';
                 foreach ($target_langs as $tl) { $params[] = $tl; }
 
                 if ($category) { $where .= ' AND sc.category=?'; $params[] = $category; }
@@ -2238,11 +2388,18 @@ try {
                         $total = (int)$count_stmt->fetchColumn();
                     }
                 } else {
-                    // 无关键词：走复合索引有序扫描
+                    // 无关键词：走复合索引有序扫描。COUNT 按条件指纹缓存 300s（爬取/删除会主动 purge）
                     $count_query = "SELECT COUNT(*) FROM search_cache sc $where";
-                    $count_stmt = $pdo->prepare($count_query);
-                    $count_stmt->execute($params);
-                    $total = (int)$count_stmt->fetchColumn();
+                    $ckey = md5($where . '|' . json_encode($params));
+                    $cached_total = _total_cache_get($root, $ckey);
+                    if ($cached_total !== null) {
+                        $total = $cached_total;
+                    } else {
+                        $count_stmt = $pdo->prepare($count_query);
+                        $count_stmt->execute($params);
+                        $total = (int)$count_stmt->fetchColumn();
+                        _total_cache_set($root, $ckey, $total);
+                    }
                     $data_query = "SELECT sc.*, CASE WHEN EXISTS (SELECT 1 FROM galleries g WHERE g.source=sc.source AND g.source_id=sc.source_id) THEN 1 ELSE 0 END as is_local FROM search_cache sc $where ORDER BY sc.uploaded_at DESC, sc.crawled_at DESC, sc.source DESC, sc.source_id DESC LIMIT $per_page OFFSET $offset";
                     $stmt = $pdo->prepare($data_query);
                     $stmt->execute($params);
@@ -2288,15 +2445,8 @@ try {
                         if ($thumb_path && is_file($thumb_path)) {
                             $thumb_url = 'api.php?action=serve_cache_thumb&source=' . urlencode($source) . '&source_id=' . urlencode($source_id);
                         }
-                        $raw_tags = (string)($row['tags'] ?? '');
-                        $raw_tags_cn = (string)($row['tags_cn'] ?? '');
-                        // 逐 tag 兜底：_t_translate_tags_json 内部对已有 name_cn 的 tag 短路跳过，
-                        // 只补缺失的（避免整行含任一 name_cn 就跳过整行导致部分 tag 缺翻译）
-                        $final_tags_cn = $raw_tags_cn;
-                        if ($raw_tags !== '') {
-                            $final_tags_cn = _t_translate_tags_json($raw_tags, $raw_tags_cn);
-                            if ($final_tags_cn === '') $final_tags_cn = $raw_tags_cn;
-                        }
+                        // 列表不返回 tags / tags_cn：占响应体积约 75%（实测 134782 B → 15389 B），
+                        // 而列表卡片一个字段都不用；详情弹窗改为按需调 action=cache_detail 单条取。
                         $results[] = [
                             'source'      => $src,
                             'source_id'   => $source_id,
@@ -2305,8 +2455,6 @@ try {
                             'category'    => $row['category'] ?? '',
                             'language'    => $row['language'] ?? '',
                             'group_name'  => $row['group_name'] ?? '',
-                            'tags'        => $raw_tags,
-                            'tags_cn'     => $final_tags_cn,
                             'total_pages' => (int)($row['total_pages'] ?? 0),
                             'artist'      => $row['artist'] ?? '',
                             'uploaded_at' => $row['uploaded_at'] ?? '',
@@ -2329,9 +2477,62 @@ try {
                     }
                 }
                 json_exit(['results' => $results, 'total' => $total, 'page' => $page, 'per_page' => $per_page]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
+            break;
+
+        // 单条缓存详情：列表接口已不返回 tags/tags_cn，详情弹窗按需取这一条
+        case 'cache_detail':
+            $source = $_GET['source'] ?? 'exhentai';
+            $source_id = $_GET['source_id'] ?? '';
+            if ($source_id === '') error_exit('source_id required');
+            $db_path = $root . '/data/ehlib.db';
+            if (!is_file($db_path)) error_exit('Database not found');
+            try {
+                $pdo = _pdo($db_path);
+                $stmt = $pdo->prepare(
+                    'SELECT source, source_id, title, title_jp, category, language, group_name, artist,
+                            total_pages, uploaded_at, tags, tags_cn, thumb_path, searched_at
+                     FROM search_cache WHERE source=? AND source_id=?'
+                );
+                $stmt->execute([$source, $source_id]);
+                $row = $stmt->fetch();
+                if (!$row) error_exit('缓存中找不到该条目');
+                $raw_tags = (string)($row['tags'] ?? '');
+                $raw_tags_cn = (string)($row['tags_cn'] ?? '');
+                // 逐 tag 兜底翻译：_t_translate_tags_json 内部对已有 name_cn 的 tag 短路跳过
+                $final_tags_cn = $raw_tags_cn;
+                if ($raw_tags !== '') {
+                    $final_tags_cn = _t_translate_tags_json($raw_tags, $raw_tags_cn);
+                    if ($final_tags_cn === '') $final_tags_cn = $raw_tags_cn;
+                }
+                $thumb_url = '';
+                $thumb_path = _thumb_abs_path($row['thumb_path'] ?? '');
+                if ($thumb_path && is_file($thumb_path)) {
+                    $thumb_url = 'api.php?action=serve_cache_thumb&source=' . urlencode($source) . '&source_id=' . urlencode($source_id);
+                }
+                $gs = $pdo->prepare('SELECT 1 FROM galleries WHERE source=? AND source_id=? LIMIT 1');
+                $gs->execute([$source, $source_id]);
+                $is_local = (bool)$gs->fetchColumn();
+                json_exit(['gallery' => [
+                    'source'      => $row['source'] ?? $source,
+                    'source_id'   => $row['source_id'] ?? $source_id,
+                    'title'       => $row['title'] ?? '',
+                    'title_jp'    => $row['title_jp'] ?? '',
+                    'category'    => $row['category'] ?? '',
+                    'language'    => $row['language'] ?? '',
+                    'group_name'  => $row['group_name'] ?? '',
+                    'artist'      => $row['artist'] ?? '',
+                    'total_pages' => (int)($row['total_pages'] ?? 0),
+                    'uploaded_at' => $row['uploaded_at'] ?? '',
+                    'tags'        => $raw_tags,
+                    'tags_cn'     => $final_tags_cn,
+                    'is_local'    => $is_local,
+                    'thumb_url'   => $thumb_url,
+                    'searched_at' => $row['searched_at'] ?? '',
+                ]]);
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'cache_artists':
@@ -2345,7 +2546,7 @@ try {
                 $stmt->execute([$source]);
                 $artists = $stmt->fetchAll();
                 json_exit(['artists' => $artists]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -2374,7 +2575,7 @@ try {
                 $stmt->execute([$source]);
                 $categories = $stmt->fetchAll();
                 json_exit(['categories' => $categories]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -2390,7 +2591,7 @@ try {
                 $stmt->execute([$source]);
                 $languages = $stmt->fetchAll();
                 json_exit(['languages' => $languages]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -2432,7 +2633,7 @@ try {
                     run_python_background(['crawl-worker'], $worker_pid_file);
                 }
                 json_exit(['message' => '爬取任务已加入队列', 'job_id' => $job_id, 'position' => $position]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'crawl_queue':
@@ -2441,7 +2642,7 @@ try {
                 $pdo->exec("CREATE TABLE IF NOT EXISTS crawl_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL DEFAULT 'exhentai', query TEXT NOT NULL, categories TEXT DEFAULT '', languages TEXT DEFAULT '', force_crawl INTEGER DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT '', started_at TEXT DEFAULT '', finished_at TEXT DEFAULT '')");
                 $jobs = $pdo->query("SELECT * FROM crawl_jobs WHERE status IN ('pending','running','cancel_requested') ORDER BY id")->fetchAll();
                 json_exit(['jobs' => $jobs]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'crawl_worker_runtime_status':
@@ -2520,7 +2721,7 @@ try {
                 $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
                 $stmt->execute();
                 json_exit(['jobs' => $stmt->fetchAll(), 'page' => $page, 'per_page' => $per_page, 'total' => $total]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'clear_crawl_history':
@@ -2528,15 +2729,37 @@ try {
             if (!in_array($scope, ['failed', 'all'], true)) error_exit('Invalid history scope');
             try {
                 $pdo = _pdo();
-                if ($scope === 'failed') {
-                    $stmt = $pdo->prepare("DELETE FROM crawl_jobs WHERE status IN ('failed','cancelled')");
-                } else {
-                    $stmt = $pdo->prepare("DELETE FROM crawl_jobs WHERE status IN ('completed','failed','cancelled')");
+                // 先把 search_cache 里指向待删 job 的引用置 NULL。
+                // 否则删掉 job 行后，search_cache.origin_job_id 会变成悬空引用
+                //（这批记录 register_completed_refresh_target 永远 JOIN 不上），
+                // 历史上 1–2052 号 job 被整批清理时就留下过 12,315 条孤儿。
+                $pending_status = $scope === 'failed'
+                    ? "'failed','cancelled'"
+                    : "'completed','failed','cancelled'";
+                $pdo->beginTransaction();
+                try {
+                    $detach = $pdo->prepare(
+                        "UPDATE search_cache SET origin_job_id=NULL
+                         WHERE origin_job_id IS NOT NULL AND origin_job_id<>0
+                           AND origin_job_id IN (SELECT id FROM crawl_jobs WHERE status IN ($pending_status))"
+                    );
+                    $detach->execute();
+                    $detached = $detach->rowCount();
+
+                    $stmt = $pdo->prepare("DELETE FROM crawl_jobs WHERE status IN ($pending_status)");
+                    $stmt->execute();
+                    $deleted = $stmt->rowCount();
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    $pdo->rollBack();
+                    throw $e;
                 }
-                $stmt->execute();
-                $deleted = $stmt->rowCount();
-                json_exit(['message' => '已清理 ' . $deleted . ' 条爬取历史', 'deleted' => $deleted]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+                json_exit([
+                    'message' => '已清理 ' . $deleted . ' 条爬取历史，解除 ' . $detached . ' 条缓存引用',
+                    'deleted' => $deleted,
+                    'detached' => $detached,
+                ]);
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'translate_search_preset_name':
@@ -2560,7 +2783,7 @@ try {
                     file_put_contents($root . '/data/crawl_cancel_' . $job['source'] . '.flag', '1');
                 }
                 json_exit(['message' => '任务停止请求已提交', 'job_id' => $job_id]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'start_verify':
@@ -2691,13 +2914,13 @@ try {
                         $stmt2 = $pdo->query('SELECT COUNT(*) as cnt FROM search_cache');
                         $row2 = $stmt2->fetch();
                         $search_cache_count = (int)($row2['cnt'] ?? 0);
-                    } catch (Exception $eSC) { $search_cache_count = 0; }
+                    } catch (Throwable $eSC) { $search_cache_count = 0; }
                     try {
                         $stmt3 = $pdo->query('SELECT COALESCE(SUM(file_size),0) as sz FROM galleries WHERE file_size IS NOT NULL AND file_size > 0');
                         $row3 = $stmt3->fetch();
                         $downloads_size = (int)($row3['sz'] ?? 0);
-                    } catch (Exception $eDS) { $downloads_size = 0; }
-                } catch (Exception $e) {}
+                    } catch (Throwable $eDS) { $downloads_size = 0; }
+                } catch (Throwable $e) {}
                 $db_size = @filesize($db_path);
                 foreach (['-wal', '-shm', '-journal'] as $suf) {
                     $extra = $db_path . $suf;
@@ -2734,9 +2957,9 @@ try {
             try {
                 $pdo = _pdo();
                 $pdo->exec("CREATE TABLE IF NOT EXISTS refresh_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, preset_id INTEGER UNIQUE, name TEXT NOT NULL, query TEXT NOT NULL, categories TEXT DEFAULT '', languages TEXT DEFAULT '', force_crawl INTEGER DEFAULT 0, completed_at TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '')");
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_kind TEXT DEFAULT ''"); } catch (Exception $eA) {}
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_artist TEXT DEFAULT ''"); } catch (Exception $eB) {}
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_favcats TEXT DEFAULT ''"); } catch (Exception $eC) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_kind TEXT DEFAULT ''"); } catch (Throwable $eA) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_artist TEXT DEFAULT ''"); } catch (Throwable $eB) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_favcats TEXT DEFAULT ''"); } catch (Throwable $eC) {}
 
                 $page = max(1, (int)($_GET['page'] ?? 1));
                 $per_page = (int)($_GET['per_page'] ?? 50);
@@ -2849,7 +3072,7 @@ try {
                     'total' => $total,
                     'total_pages' => $total_pages,
                 ]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         // ————— 手动加入 / 移除定期刷新对象（关注对象）—————
@@ -2933,9 +3156,9 @@ try {
             try {
                 $pdo = _pdo();
                 $pdo->exec("CREATE TABLE IF NOT EXISTS refresh_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, preset_id INTEGER UNIQUE, name TEXT NOT NULL, query TEXT NOT NULL, categories TEXT DEFAULT '', languages TEXT DEFAULT '', force_crawl INTEGER DEFAULT 0, completed_at TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '')");
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_kind TEXT DEFAULT ''"); } catch (Exception $eA) {}
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_artist TEXT DEFAULT ''"); } catch (Exception $eB) {}
-                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_favcats TEXT DEFAULT ''"); } catch (Exception $eC) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_kind TEXT DEFAULT ''"); } catch (Throwable $eA) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_artist TEXT DEFAULT ''"); } catch (Throwable $eB) {}
+                try { $pdo->exec("ALTER TABLE refresh_targets ADD COLUMN origin_favcats TEXT DEFAULT ''"); } catch (Throwable $eC) {}
 
                 $existing = [];
                 foreach ($pdo->query("SELECT id,query,origin_artist,origin_kind FROM refresh_targets")->fetchAll(PDO::FETCH_ASSOC) as $row) {
@@ -3000,7 +3223,7 @@ try {
                     'invalid' => $invalid,
                     'items' => $items,
                 ]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'delete_refresh_target':
@@ -3012,7 +3235,7 @@ try {
                 $stmt->execute([$id]);
                 if ($stmt->rowCount() < 1) error_exit('刷新对象不存在或已删除');
                 json_exit(['message' => '已移除该刷新对象']);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'toggle_refresh_target':
@@ -3025,7 +3248,7 @@ try {
                 $stmt->execute([$enabled, $id]);
                 if ($stmt->rowCount() < 1) error_exit('Refresh target not found or unchanged');
                 json_exit(['message' => $enabled ? '已开启定期刷新' : '已关闭定期刷新']);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'parse_cookie_string':
@@ -3059,7 +3282,7 @@ try {
                 $stmt = $pdo->query("SELECT id, tag_type, tag_value, created_at FROM tag_blacklist ORDER BY tag_type, tag_value");
                 $tags = $stmt ? $stmt->fetchAll() : [];
                 json_exit(['tags' => $tags]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'add_blacklist_tag':
@@ -3081,8 +3304,9 @@ try {
                     $s = $pdo->prepare("INSERT OR IGNORE INTO excluded_participants (kind, name, reason) VALUES ('group', ?, 'added via tag_blacklist')");
                     $s->execute([$tag_value]);
                 }
+                _total_cache_purge($root);
                 json_exit(['message' => '已加入排除黑名单（精确类已同步到 O(1) 排除表）']);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'delete_blacklist_tag':
@@ -3110,8 +3334,9 @@ try {
                         }
                     }
                 }
+                _total_cache_purge($root);
                 json_exit(['message' => '已移除']);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         // ————— 精确排除表的直接管理接口（O(1) 加/删）—————
@@ -3129,7 +3354,7 @@ try {
                 // 顺带清掉本地 galleries 记录（根除"删了又从本地出来"循环）
                 $pdo->prepare("DELETE FROM galleries WHERE source=? AND source_id=?")->execute([$source, $source_id]);
                 json_exit(['ok' => true, 'message' => '已加入单本排除']);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'remove_excluded_sid':
@@ -3143,7 +3368,7 @@ try {
                 $stmt = $pdo->prepare("DELETE FROM excluded_sids WHERE source=? AND source_id=?");
                 $stmt->execute([$source, $source_id]);
                 json_exit(['ok' => true, 'removed' => $stmt->rowCount()]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'list_excluded_sids':
@@ -3156,7 +3381,7 @@ try {
                 $cnt  = (int)$pdo->query("SELECT COUNT(*) FROM excluded_sids")->fetchColumn();
                 $p_cnt = (int)$pdo->query("SELECT COUNT(*) FROM excluded_participants")->fetchColumn();
                 json_exit(['rows' => $rows, 'total_excluded_sids' => $cnt, 'total_excluded_participants' => $p_cnt]);
-            } catch (Exception $e) { error_exit($e->getMessage()); }
+            } catch (Throwable $e) { error_exit($e->getMessage()); }
             break;
 
         case 'save_search_preset':
@@ -3199,11 +3424,11 @@ try {
                     force_crawl INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT ''
                 )");
-                try { $pdo->exec("ALTER TABLE search_presets ADD COLUMN languages TEXT DEFAULT NULL"); } catch (Exception $e) {}
+                try { $pdo->exec("ALTER TABLE search_presets ADD COLUMN languages TEXT DEFAULT NULL"); } catch (Throwable $e) {}
                 $stmt = $pdo->prepare('INSERT OR REPLACE INTO search_presets (name, keyword, categories, languages, force_crawl, created_at) VALUES (?, ?, ?, ?, ?, datetime(\'now\', \'localtime\'))');
                 $stmt->execute([$name, $keyword, $categories, $languages, $force ? 1 : 0]);
                 json_exit(['message' => '已保存']);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -3212,11 +3437,11 @@ try {
             $db_path = $root . '/data/ehlib.db';
             try {
                 $pdo = _pdo($db_path);
-                try { $pdo->exec("ALTER TABLE search_presets ADD COLUMN languages TEXT DEFAULT NULL"); } catch (Exception $e) {}
+                try { $pdo->exec("ALTER TABLE search_presets ADD COLUMN languages TEXT DEFAULT NULL"); } catch (Throwable $e) {}
                 $stmt = $pdo->query("SELECT id, name, keyword, categories, languages, force_crawl, created_at FROM search_presets ORDER BY created_at DESC");
                 $presets = $stmt->fetchAll();
                 json_exit(['presets' => $presets]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -3230,7 +3455,7 @@ try {
                 $stmt = $pdo->prepare('DELETE FROM search_presets WHERE id=?');
                 $stmt->execute([$id]);
                 json_exit(['message' => '已删除']);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -3317,7 +3542,7 @@ try {
                     $stmt->execute([$source]);
                 }
                 json_exit(['galleries' => $stmt->fetchAll()]);
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 error_exit($e->getMessage());
             }
             break;
@@ -4009,6 +4234,6 @@ try {
         default:
             error_exit('Unknown action: ' . $action);
     }
-} catch (Exception $e) {
+} catch (Throwable $e) {
     error_exit($e->getMessage());
 }
